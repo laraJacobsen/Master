@@ -20,10 +20,11 @@ import re
 import secrets
 import sqlite3
 import threading
+import time
 from collections import defaultdict
 from datetime import datetime, timezone
 
-from backend import hint_policy
+from backend import hint_policy, task_timer
 
 DB_PATH = os.environ.get(
     "PROTOTYPE_DB_PATH",
@@ -157,6 +158,26 @@ def init_db():
         # the folder's id), so a task exports back as it was imported.
         if "task_meta" not in existing_q_columns:
             conn.execute("ALTER TABLE questions ADD COLUMN task_meta TEXT")
+        # The lecturer's live timer controls (backend/task_timer.py): set while the
+        # timer is paused, and the seconds spent in earlier pauses.
+        if "paused_at" not in existing_q_columns:
+            conn.execute("ALTER TABLE questions ADD COLUMN paused_at TEXT")
+        if "paused_total_s" not in existing_q_columns:
+            conn.execute("ALTER TABLE questions ADD COLUMN paused_total_s INTEGER NOT NULL DEFAULT 0")
+        # Every change to a live task's timer, for the thesis: start, extend (+N s),
+        # pause, resume, end_now. seconds_remaining is what was left right after it.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS timer_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                question_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                delta_seconds INTEGER,
+                seconds_remaining INTEGER NOT NULL
+            )
+            """
+        )
         # A question that was already `live` before started_at existed (e.g.
         # an existing checkout's seeded sum-ints) would otherwise have no
         # timer zero-point -- backfill it to "now" so its countdown starts
@@ -656,9 +677,12 @@ def start_question(question_id: str) -> None:
             raise LectureStateError("Open the lobby before starting the lecture.")
         conn.execute("UPDATE questions SET status = 'closed' WHERE status = 'live' AND id != ?", (question_id,))
         conn.execute(
-            "UPDATE questions SET status = 'live', started_at = ?, lecture_id = ? WHERE id = ?",
+            "UPDATE questions SET status = 'live', started_at = ?, lecture_id = ?, paused_at = NULL, "
+            "paused_total_s = 0 WHERE id = ?",
             (datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"), active["id"], question_id),
         )
+        duration = conn.execute("SELECT duration_seconds FROM questions WHERE id = ?", (question_id,)).fetchone()
+        _log_timer_event(conn, question_id, "start", None, duration["duration_seconds"] if duration else 0)
         conn.commit()
         conn.close()
 
@@ -684,20 +708,119 @@ def close_question(question_id: str) -> None:
     update_question(question_id, {"status": "closed"})
 
 
+class TimerError(ValueError):
+    """A timer change that doesn't apply now (task not running, already paused...)."""
+
+
+def _log_timer_event(conn, question_id: str, action: str, delta, remaining: int, now: float = None) -> None:
+    conn.execute(
+        "INSERT INTO timer_events (created_at, question_id, action, delta_seconds, seconds_remaining) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (sqlite_ts(now if now is not None else time.time()), question_id, action, delta, remaining),
+    )
+
+
+def change_timer(question_id: str, action: str, seconds: int = None, now: float = None) -> dict:
+    """The lecturer's live timer controls, done and logged in one transaction:
+
+      extend   add `seconds` to the running time (while running or paused, not once
+               time is up -- see the README's known limitations)
+      pause    freeze the countdown
+      resume   continue it
+      end_now  run it out now ("End task now"): what's left becomes 0, and a pause
+               ends, so the task takes the same "time's up" path as a timer that ran out
+
+    Returns the question row after the change. Raises TimerError when the change
+    doesn't apply (the task isn't live, time is already up, already paused...)."""
+    now = time.time() if now is None else now
+    with _lock:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT * FROM questions WHERE id = ?", (question_id,)).fetchone()
+            if not row:
+                raise TimerError("Not found")
+            q = dict(row)
+            if q["status"] != "live" or not q.get("started_at"):
+                raise TimerError("This task isn't running.")
+            left = task_timer.seconds_remaining(q, now)
+            if left <= 0:
+                raise TimerError("Time is already up for this task.")
+            paused = task_timer.is_paused(q)
+            delta = None
+            if action == "extend":
+                if not isinstance(seconds, int) or not (
+                    task_timer.MIN_EXTEND_SECONDS <= seconds <= task_timer.MAX_EXTEND_SECONDS
+                ):
+                    raise TimerError(f"Add between {task_timer.MIN_EXTEND_SECONDS} and "
+                                     f"{task_timer.MAX_EXTEND_SECONDS} seconds.")
+                if q["duration_seconds"] + seconds > task_timer.MAX_DURATION_SECONDS:
+                    raise TimerError("A task can run at most "
+                                     f"{task_timer.MAX_DURATION_SECONDS // 3600} hours.")
+                q["duration_seconds"] += seconds
+                delta = seconds
+            elif action == "pause":
+                if paused:
+                    raise TimerError("The timer is already paused.")
+                q["paused_at"] = sqlite_ts(now)
+            elif action == "resume":
+                if not paused:
+                    raise TimerError("The timer isn't paused.")
+                q["paused_total_s"] = (q.get("paused_total_s") or 0) + max(0, int(now - epoch_of(q["paused_at"])))
+                q["paused_at"] = None
+            elif action == "end_now":
+                if paused:
+                    q["paused_total_s"] = (q.get("paused_total_s") or 0) + max(0, int(now - epoch_of(q["paused_at"])))
+                    q["paused_at"] = None
+                used = int(task_timer.seconds_used(q, now))
+                delta = used - q["duration_seconds"]
+                q["duration_seconds"] = max(0, used)
+            else:
+                raise TimerError(f"Unknown timer action {action!r}.")
+            conn.execute(
+                "UPDATE questions SET duration_seconds = ?, paused_at = ?, paused_total_s = ? WHERE id = ?",
+                (q["duration_seconds"], q.get("paused_at"), q.get("paused_total_s") or 0, question_id),
+            )
+            _log_timer_event(conn, question_id, action, delta, task_timer.seconds_remaining(q, now), now)
+            conn.commit()
+        finally:
+            conn.close()
+    return get_question_row(question_id)
+
+
 def end_question_now(question_id: str) -> None:
-    """Runs a live question's timer out early (the lecturer's "End task now")
-    by shortening duration_seconds to the time already elapsed. Deliberately
-    not close_question(): the question stays live, so it goes through the
-    exact same "time's up" path as a timer that ran out on its own --
+    """Runs a live question's timer out early (the lecturer's "End task now").
+    Deliberately not close_question(): the question stays live, so it goes through
+    the exact same "time's up" path as a timer that ran out on its own --
     students' unsubmitted code gets auto-submitted, and "Show on full screen"
     examples reach their waiting screens. Moving on is still "Next task"."""
-    row = get_question_row(question_id)
-    if not row or row["status"] != "live" or not row.get("started_at"):
-        return
-    started = datetime.strptime(row["started_at"], "%Y-%m-%d %H:%M:%S")
-    elapsed = int((datetime.utcnow() - started).total_seconds())
-    if elapsed < row["duration_seconds"]:
-        update_question(question_id, {"duration_seconds": max(0, elapsed)})
+    try:
+        change_timer(question_id, "end_now")
+    except TimerError:
+        pass
+
+
+def last_timer_event_at(question_id: str, action: str):
+    """created_at of the question's latest timer event of this kind, or None."""
+    with _lock:
+        conn = _connect()
+        row = conn.execute(
+            "SELECT MAX(created_at) AS t FROM timer_events WHERE question_id = ? AND action = ?",
+            (question_id, action),
+        ).fetchone()
+        conn.close()
+    return row["t"] if row else None
+
+
+def timer_events(question_id: str) -> list:
+    """The question's timer log, oldest first."""
+    with _lock:
+        conn = _connect()
+        rows = conn.execute(
+            "SELECT created_at, action, delta_seconds, seconds_remaining FROM timer_events "
+            "WHERE question_id = ? ORDER BY id", (question_id,)
+        ).fetchall()
+        conn.close()
+    return [dict(r) for r in rows]
 
 
 def next_draft_question():

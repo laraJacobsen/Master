@@ -48,7 +48,7 @@ from backend.aggregation import (
     session_summary,
     student_recap,
 )
-from backend import code_normalize, hint_policy, rate_limit, task_format, task_import, task_runner, test_files
+from backend import code_normalize, hint_policy, rate_limit, task_format, task_import, task_runner, task_timer, test_files
 from backend.hint_ladder import clean_ladder, draft_hint_ladder
 from backend.ai_feedback import _traceback_for, judge_and_feedback
 from backend.judge0_client import Judge0Error, run_submission, run_test_cases
@@ -915,6 +915,39 @@ def api_lecturer_end_question_now(question_id: str):
     return store.get_question_row(question_id)
 
 
+class TimerChange(BaseModel):
+    action: str  # extend | pause | resume
+    seconds: int | None = None  # extend only
+
+
+def _timer_reply(question: dict) -> dict:
+    return {**task_timer.view(question, time.time()), "events": store.timer_events(question["id"])}
+
+
+@app.post("/api/lecturer/questions/{question_id}/timer")
+def api_lecturer_timer(question_id: str, req: TimerChange):
+    """The live dashboard's "+N min" and "Pause"/"Resume" (backend/task_timer.py). The
+    new time reaches students and the projector on their next status poll."""
+    if req.action not in ("extend", "pause", "resume"):
+        raise HTTPException(status_code=422, detail="action must be extend, pause or resume.")
+    try:
+        question = store.change_timer(question_id, req.action, req.seconds)
+    except store.TimerError as e:
+        if str(e) == "Not found":
+            raise HTTPException(status_code=404, detail="Not found")
+        raise HTTPException(status_code=409, detail=str(e))
+    return _timer_reply(question)
+
+
+@app.get("/api/lecturer/questions/{question_id}/timer")
+def api_lecturer_timer_state(question_id: str):
+    """The timer now and its log (every start, extension, pause, resume, end)."""
+    question = store.get_question_row(question_id)
+    if not question:
+        raise HTTPException(status_code=404, detail="Not found")
+    return _timer_reply(question)
+
+
 @app.get("/api/lecturer/questions/{question_id}/shown_submissions")
 def api_lecturer_shown_submissions(question_id: str):
     """Ids of the single submissions the lecturer is showing the class (see
@@ -1214,11 +1247,7 @@ def api_lecture_recap(student: dict = Depends(_student)):
 
 
 def _seconds_remaining(question: dict) -> int:
-    if not question.get("started_at"):
-        return question["duration_seconds"]
-    started = datetime.strptime(question["started_at"], "%Y-%m-%d %H:%M:%S")
-    elapsed = (datetime.utcnow() - started).total_seconds()
-    return max(0, int(question["duration_seconds"] - elapsed))
+    return task_timer.seconds_remaining(question, time.time())
 
 
 @app.get("/api/build")
@@ -1280,7 +1309,8 @@ def api_lecture_status():
             ],
             "duration_seconds": question["duration_seconds"],
             "started_at": question["started_at"],
-            "seconds_remaining": _seconds_remaining(question),
+            # The server's count (backend/task_timer.py): pages only display it.
+            **task_timer.view(question, time.time()),
         },
         # What the lecturer is showing the class: the screen queue's current
         # entry (aggregation.shown_examples()) -- only once time is up, so no
@@ -1527,6 +1557,16 @@ IDLE_NUDGE_MESSAGE = (
 )
 
 
+def _idle_seconds(activity_row: dict, question: dict) -> float:
+    """Seconds since the student last typed (or opened the task), not counting a
+    pause before the last resume: while the lecturer explains, nobody goes idle."""
+    since = activity_row["last_edit_at"] or activity_row["first_seen_at"]
+    resumed = store.last_timer_event_at(question["id"], "resume")
+    if resumed and resumed > since:  # same fixed-width UTC format, so text order is time order
+        since = resumed
+    return _seconds_since(since)
+
+
 def _seconds_since(sqlite_ts: str) -> float:
     then = datetime.strptime(sqlite_ts, "%Y-%m-%d %H:%M:%S")
     return (datetime.utcnow() - then).total_seconds()
@@ -1550,8 +1590,10 @@ def api_lecture_activity(req: ActivityRequest, student: dict = Depends(_student)
     ):
         return {"nudge": None}
     row = store.record_activity(req.question_id, student_name, req.edited)
+    if task_timer.is_paused(question):  # the lecturer is explaining: no nudges
+        return {"nudge": None}
     threshold = question["idle_nudge_seconds"]
-    idle_for = _seconds_since(row["last_edit_at"] or row["first_seen_at"])
+    idle_for = _idle_seconds(row, question)
     if (
         threshold > 0
         and idle_for >= threshold
@@ -2230,10 +2272,10 @@ def api_lecturer_question_activity(question_id: str):
             result.append({"student_name": name, "status": "away", "idle_seconds": None, "nudged": False,
                            **attempts.get(name, _NO_ATTEMPTS)})
             continue
-        idle_for = _seconds_since(row["last_edit_at"] or row["first_seen_at"])
+        idle_for = _idle_seconds(row, question)
         if _seconds_since(row["last_seen_at"]) > AWAY_AFTER_SECONDS:
             status = "away"
-        elif idle_for >= threshold:
+        elif idle_for >= threshold and not task_timer.is_paused(question):
             status = "idle"
         else:
             status = "active"
