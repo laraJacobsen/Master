@@ -67,6 +67,8 @@ export interface LiveQuestion extends PublicQuestion {
   duration_seconds: number;
   started_at: string | null;
   seconds_remaining: number;
+  // The lecturer paused the timer (backend/task_timer.py): the countdown stands still.
+  paused: boolean;
   // Test-graded tasks: the editor's files, name and size only (contents come from
   // GET /api/lecture/questions/{id}/workspace); null for stdout tasks.
   workspace?: WorkspaceEntry[] | null;
@@ -517,6 +519,22 @@ export interface StudentActivity {
   penalty: number | null;
   // Why they look like they're spamming Submit, or null.
   spam: string | null;
+}
+
+// One change to a live task's timer (backend/store.py's timer_events).
+export interface TimerEvent {
+  created_at: string;
+  action: "start" | "extend" | "pause" | "resume" | "end_now";
+  delta_seconds: number | null;
+  seconds_remaining: number;
+}
+
+// GET/POST /api/lecturer/questions/{id}/timer -- the server's count; pages only show it.
+export interface TimerView {
+  seconds_remaining: number;
+  duration_seconds: number;
+  paused: boolean;
+  events: TimerEvent[];
 }
 
 // GET/POST /api/lecturer/questions/{id}/hint_release

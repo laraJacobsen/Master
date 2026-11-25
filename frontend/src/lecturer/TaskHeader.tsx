@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { ActivityStatus, QuestionRow } from "../shared/types";
+import type { ActivityStatus, QuestionRow, TimerEvent } from "../shared/types";
 import { Menu } from "../shared/Menu";
 import type { MenuEntry } from "../shared/Menu";
 import { Button, Eyebrow, formatMMSS } from "../shared/ui";
@@ -45,6 +45,13 @@ export interface LiveHeroProps {
   releasedHintLevel: number | null;
   releasingHint: boolean;
   onReleaseHint: () => void;
+  // The lecturer paused the timer (backend/task_timer.py).
+  paused: boolean;
+  // The timer's log, oldest first (null = not loaded); the latest change shows under the clock.
+  timerEvents: TimerEvent[] | null;
+  timerBusy: boolean;
+  onExtend: (seconds: number) => void;
+  onTogglePause: () => void;
 }
 
 // Same white-on-purple button as the home page's "Lecture in progress" panel.
@@ -83,6 +90,11 @@ export function LiveHero(props: LiveHeroProps) {
     releasedHintLevel,
     releasingHint,
     onReleaseHint,
+    paused,
+    timerEvents,
+    timerBusy,
+    onExtend,
+    onTogglePause,
   } = props;
   const [showTask, setShowTask] = useState(false);
   const [compact, setCompact] = useState(false);
@@ -301,12 +313,13 @@ export function LiveHero(props: LiveHeroProps) {
                 </p>
               </div>
               <div className="text-right">
-                <Eyebrow className={muted}>{ended ? "Time's up" : "Time remaining"}</Eyebrow>
+                <Eyebrow className={muted}>{ended ? "Time's up" : paused ? "Paused" : "Time remaining"}</Eyebrow>
                 <div
                   role="timer"
                   className={cx(
                     "mt-2 font-mono text-6xl leading-none font-semibold tracking-tight tabular-nums lg:text-7xl",
                     ended && "text-white/50",
+                    paused && running && "text-white/60",
                   )}
                 >
                   {secondsRemaining != null ? formatMMSS(secondsRemaining) : "--:--"}
@@ -323,6 +336,15 @@ export function LiveHero(props: LiveHeroProps) {
                     style={{ width: `${timeFraction * 100}%` }}
                   />
                 </div>
+                {controls && running && (
+                  <TimerControls
+                    paused={paused}
+                    busy={timerBusy || advancing}
+                    events={timerEvents}
+                    onExtend={onExtend}
+                    onTogglePause={onTogglePause}
+                  />
+                )}
               </div>
             </div>
 
@@ -439,7 +461,8 @@ export function LiveHero(props: LiveHeroProps) {
           <div className="hidden w-40 md:block">
             <VerdictBar tracks={tracks} expected={expected} thin onAccent={onBand} />
           </div>
-          <span className={cx("font-mono text-lg font-semibold tabular-nums", ended && "text-white/50")}>
+          <span className={cx("font-mono text-lg font-semibold tabular-nums", (ended || (paused && running)) && "text-white/50")}>
+            {paused && running && <span className="mr-2 font-sans text-[13px] font-medium">Paused</span>}
             {secondsRemaining != null ? formatMMSS(secondsRemaining) : "--:--"}
           </span>
           {nextButton("md")}
@@ -447,6 +470,111 @@ export function LiveHero(props: LiveHeroProps) {
         </div>
       </div>
     </>
+  );
+}
+
+// How much "+N min" adds; the lecturer picks it from the chevron menu and it's remembered.
+const EXTEND_CHOICES = [1, 2, 5] as const;
+const EXTEND_KEY = "lecturer.extendMinutes";
+
+function readExtendMinutes(): number {
+  try {
+    const v = Number(window.localStorage.getItem(EXTEND_KEY));
+    return (EXTEND_CHOICES as readonly number[]).includes(v) ? v : 2;
+  } catch {
+    return 2;
+  }
+}
+
+const ON_BAND_SECONDARY =
+  "border border-white/30 bg-white/10 text-white transition-colors hover:bg-white/20 active:bg-white/25 " +
+  "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white disabled:cursor-not-allowed disabled:opacity-50";
+
+function eventText(e: TimerEvent): string {
+  const at = new Date(e.created_at.replace(" ", "T") + "Z").toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  switch (e.action) {
+    case "extend":
+      return `+${Math.round((e.delta_seconds ?? 0) / 60)} min at ${at}`;
+    case "pause":
+      return `Paused at ${at}`;
+    case "resume":
+      return `Resumed at ${at}`;
+    case "end_now":
+      return `Ended early at ${at}`;
+    default:
+      return `Started at ${at}`;
+  }
+}
+
+export interface TimerControlsProps {
+  paused: boolean;
+  busy: boolean;
+  events: TimerEvent[] | null;
+  onExtend: (seconds: number) => void;
+  onTogglePause: () => void;
+}
+
+// Under the clock while students work: "+2 min" (press it as often as needed; the
+// chevron picks +1/+2/+5), Pause/Resume, and the last change. The server keeps the
+// time; students and the projector pick it up on their next status poll.
+export function TimerControls({ paused, busy, events, onExtend, onTogglePause }: TimerControlsProps) {
+  const [minutes, setMinutes] = useState(readExtendMinutes);
+  const last = events?.filter((e) => e.action !== "start").at(-1) ?? null;
+  const extendBy = (m: number) => {
+    setMinutes(m);
+    try {
+      window.localStorage.setItem(EXTEND_KEY, String(m));
+    } catch {
+      // Private mode: the choice just isn't remembered.
+    }
+    onExtend(m * 60);
+  };
+  return (
+    <div className="mt-4 grid justify-items-end gap-2">
+      <div className="flex items-center gap-2">
+        <div className="flex">
+          <button
+            type="button"
+            onClick={() => onExtend(minutes * 60)}
+            disabled={busy}
+            className={cx(ON_BAND_SECONDARY, "h-9 rounded-l-lg border-r-0 px-3 font-mono text-sm font-semibold tabular-nums")}
+            title={`Give everyone ${minutes} more minute${minutes === 1 ? "" : "s"}`}
+          >
+            +{minutes} min
+          </button>
+          <Menu
+            label="Add a different amount of time"
+            align="right"
+            triggerClassName={cx(ON_BAND_SECONDARY, "grid h-9 w-8 place-items-center rounded-r-lg")}
+            trigger={
+              <svg className="size-3.5" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M4 6l4 4 4-4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            }
+            items={EXTEND_CHOICES.map((m) => ({
+              label: (
+                <span className="flex w-full items-center justify-between">
+                  <span className="font-mono tabular-nums">+{m} min</span>
+                  {m === minutes && <span className="text-[12px] text-zinc-400">default</span>}
+                </span>
+              ),
+              disabled: busy,
+              onSelect: () => extendBy(m),
+            }))}
+          />
+        </div>
+        <button
+          type="button"
+          onClick={onTogglePause}
+          disabled={busy}
+          aria-pressed={paused}
+          className={cx(ON_BAND_SECONDARY, "h-9 rounded-lg px-3 text-sm font-medium", paused && "bg-white text-brand-700 hover:bg-brand-50")}
+        >
+          {paused ? "Resume" : "Pause"}
+        </button>
+      </div>
+      {last && <p className="text-[12px] text-white/70">{eventText(last)}</p>}
+    </div>
   );
 }
 

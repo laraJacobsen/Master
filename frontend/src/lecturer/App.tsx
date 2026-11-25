@@ -9,6 +9,7 @@ import type {
   ScreenQueueEntry,
   StudentActivity,
   SubmissionRow,
+  TimerView,
 } from "../shared/types";
 import {
   fetchActiveLecture,
@@ -21,6 +22,8 @@ import {
   fetchSubmissionDetail,
   fetchSubmissions,
   endQuestionNow,
+  fetchTimer,
+  changeTimer,
   fetchHintRelease,
   releaseHint,
   finishLecture,
@@ -169,6 +172,10 @@ export default function App() {
   // lecture controls -- see api_lecture_next/finish in backend/main.py.
   const [question, setQuestion] = useState<QuestionRow | null>(null);
   const [secondsRemaining, setSecondsRemaining] = useState<number | null>(null);
+  // The server's timer (backend/task_timer.py) and when it was read, so the clock
+  // can tick between polls without trusting this laptop's clock for the end time.
+  const [timer, setTimer] = useState<{ view: TimerView; at: number } | null>(null);
+  const [timerBusy, setTimerBusy] = useState(false);
   const [advancing, setAdvancing] = useState(false);
   const [advanceMessage, setAdvanceMessage] = useState<string | null>(null);
   const [lectureFinished, setLectureFinished] = useState(false);
@@ -373,6 +380,12 @@ export default function App() {
         .catch(() => {
           // Backend not reachable yet -- stay quiet and retry on the next poll.
         });
+      if (MOCK) return;
+      fetchTimer(QUESTION_ID)
+        .then((view) => setTimer({ view, at: Date.now() }))
+        .catch(() => {
+          // Same: retry on the next poll.
+        });
     };
 
     poll();
@@ -419,6 +432,16 @@ export default function App() {
       setSecondsRemaining(null);
       return;
     }
+    if (timer) {
+      // The server's count, ticking locally until the next poll; frozen while paused.
+      const { view, at } = timer;
+      const left = () => (view.paused ? view.seconds_remaining : Math.max(0, view.seconds_remaining - Math.round((Date.now() - at) / 1000)));
+      setSecondsRemaining(left());
+      if (view.paused) return;
+      const t = window.setInterval(() => setSecondsRemaining(left()), 1000);
+      return () => window.clearInterval(t);
+    }
+    // Mock mode (no timer endpoint): worked out from the question row.
     const startedMs = new Date(question.started_at.replace(" ", "T") + "Z").getTime();
     const endMs = startedMs + question.duration_seconds * 1000;
     const tick = () => {
@@ -428,7 +451,7 @@ export default function App() {
     tick();
     const t = window.setInterval(tick, 1000);
     return () => window.clearInterval(t);
-  }, [question]);
+  }, [question, timer]);
 
   async function handleNextTask() {
     if (MOCK) {
@@ -474,6 +497,25 @@ export default function App() {
     }
   }
 
+  // "+N min" and Pause/Resume. Pressing "+2 min" twice adds 4: each press is its own change.
+  async function handleTimerChange(change: Parameters<typeof changeTimer>[1]) {
+    if (!QUESTION_ID) return;
+    if (MOCK) {
+      toast("Mock mode: the timer controls don't do anything here.");
+      return;
+    }
+    setTimerBusy(true);
+    try {
+      const view = await changeTimer(QUESTION_ID, change);
+      setTimer({ view, at: Date.now() });
+      if (change.action === "extend") toast(`+${Math.round(change.seconds / 60)} min for everyone`);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Could not change the timer.", "danger");
+    } finally {
+      setTimerBusy(false);
+    }
+  }
+
   async function handleEndTaskNow() {
     if (!QUESTION_ID) return;
     if (MOCK) {
@@ -485,6 +527,9 @@ export default function App() {
     setAdvanceMessage(null);
     try {
       setQuestion(await endQuestionNow(QUESTION_ID));
+      fetchTimer(QUESTION_ID)
+        .then((view) => setTimer({ view, at: Date.now() }))
+        .catch(() => undefined);
     } catch (e) {
       setAdvanceMessage(e instanceof Error ? e.message : "Could not end this task.");
     } finally {
@@ -866,6 +911,11 @@ export default function App() {
           releasedHintLevel={releasedHint}
           releasingHint={releasingHint}
           onReleaseHint={() => void handleReleaseHint()}
+          paused={timer?.view.paused ?? false}
+          timerEvents={timer?.view.events ?? null}
+          timerBusy={timerBusy}
+          onExtend={(seconds) => void handleTimerChange({ action: "extend", seconds })}
+          onTogglePause={() => void handleTimerChange({ action: timer?.view.paused ? "resume" : "pause" })}
         />
       )}
       <Page width={QUESTION_ID && !LECTURE_ID ? "full" : "wide"}>

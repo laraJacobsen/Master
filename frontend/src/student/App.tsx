@@ -266,6 +266,12 @@ export default function App() {
   const [example, setExample] = useState<TestCase | null>(null);
   const [durationSeconds, setDurationSeconds] = useState<number | null>(null);
   const [secondsRemaining, setSecondsRemaining] = useState<number | null>(null);
+  // The lecturer paused the timer: the countdown stands still (editing still works).
+  const [paused, setPaused] = useState(false);
+  const pausedRef = useRef(false);
+  // The local countdown reached 0 and the server is being asked whether time is
+  // really up (the lecturer may have just added time) -- see the countdown below.
+  const confirmingTimeUpRef = useRef(false);
 
   // The name typed on the join screen (see JOIN_NAME_KEY) -- fixed for the
   // rest of the lecture, so submissions, the activity heartbeat and the
@@ -534,6 +540,21 @@ export default function App() {
     performSubmit(qId, trimmedCode);
   }
 
+  // The local countdown reached 0. The server keeps the time, and the lecturer may
+  // have added some since the last poll, so ask it before auto-submitting: the
+  // status reply goes through applyStatus, which ends the task only if the server
+  // says time is up. Unreachable server: end it here, as before.
+  function confirmTimeUp(qId: string) {
+    if (autoSubmittedRef.current || confirmingTimeUpRef.current) return;
+    confirmingTimeUpRef.current = true;
+    fetchLectureStatus()
+      .then(applyStatus)
+      .catch(() => handleTimeUp(qId))
+      .finally(() => {
+        confirmingTimeUpRef.current = false;
+      });
+  }
+
   function applyStatus(status: LectureStatus) {
     // The page was updated on the server while this tab was open: reload to the new
     // code. The code being written is safe (autosaved, and flushed on pagehide); wait
@@ -587,6 +608,10 @@ export default function App() {
 
     const q = status.question;
     setSecondsRemaining(q.seconds_remaining);
+    // Extensions change the duration too (the time bar's 100 %).
+    setDurationSeconds(q.duration_seconds);
+    pausedRef.current = !!q.paused;
+    setPaused(!!q.paused);
     setFiles(q.files ?? []);
     setOutputFile(q.output_file ?? null);
 
@@ -738,11 +763,12 @@ export default function App() {
   useEffect(() => {
     if (phase !== "answering") return;
     const t = window.setInterval(() => {
+      if (pausedRef.current) return; // the lecturer paused the timer
       setSecondsRemaining((prev) => {
         if (prev == null) return prev;
         const next = prev - 1;
         if (next <= 0 && questionIdRef.current) {
-          handleTimeUp(questionIdRef.current);
+          confirmTimeUp(questionIdRef.current);
         }
         return Math.max(0, next);
       });
@@ -1109,15 +1135,22 @@ export default function App() {
                 items={[<span className="capitalize">{language}</span>]}
               />
               {secondsRemaining != null && !locked && (
-                <span
-                  role="timer"
-                  aria-label="Time left"
-                  className={cx(
-                    "font-mono text-xl font-semibold tracking-tight tabular-nums",
-                    lowTime ? "text-red-600" : "text-zinc-950",
+                <span className="flex items-baseline gap-2">
+                  {paused && (
+                    <span className="rounded-md bg-brand-50 px-1.5 py-0.5 text-[12px] font-semibold text-brand-700">
+                      Paused
+                    </span>
                   )}
-                >
-                  {formatMMSS(secondsRemaining)}
+                  <span
+                    role="timer"
+                    aria-label={paused ? "Time left (paused)" : "Time left"}
+                    className={cx(
+                      "font-mono text-xl font-semibold tracking-tight tabular-nums",
+                      paused ? "text-zinc-400" : lowTime ? "text-red-600" : "text-zinc-950",
+                    )}
+                  >
+                    {formatMMSS(secondsRemaining)}
+                  </span>
                 </span>
               )}
             </div>
