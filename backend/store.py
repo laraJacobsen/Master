@@ -77,6 +77,9 @@ def init_db():
             # student submitted (source_code then holds them joined, see
             # backend/task_import.join_files). NULL for a one-file submission.
             ("files", "TEXT"),
+            # Task parts (backend/task_parts.py): the part (0 = A) the student was on
+            # when they submitted. NULL = a submission from before parts, i.e. part A.
+            ("part", "INTEGER"),
         ):
             if column not in existing:
                 conn.execute(f"ALTER TABLE submissions ADD COLUMN {column} {sqltype}")
@@ -1258,8 +1261,8 @@ def save_submission(row: dict) -> int:
             INSERT INTO submissions
                 (student_name, question_id, language, source_code, attempt_number,
                  tests_passed, tests_total, verdict, error_type, exec_verdict,
-                 rejection_reason, feedback, discussion_point, raw_test_results, files, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))
+                 rejection_reason, feedback, discussion_point, raw_test_results, files, part, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))
             """,
             (
                 row["student_name"],
@@ -1277,6 +1280,7 @@ def save_submission(row: dict) -> int:
                 row["discussion_point"],
                 row["raw_test_results"],
                 json.dumps(row["files"]) if row.get("files") else None,
+                row.get("part"),
                 row.get("created_at"),
             ),
         )
@@ -1296,17 +1300,20 @@ def sqlite_ts(epoch: float) -> str:
     return datetime.fromtimestamp(int(epoch), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def counted_attempt_times(student_name: str, question_id: str) -> list:
+def counted_attempt_times(student_name: str, question_id: str, part: int = None) -> list:
     """Epoch seconds of the student's counted attempts on a question, oldest first:
     every stored submission except those rejected before running (empty code, too
-    long, ...), which never reach the grader and so never unlock a hint."""
+    long, ...), which never reach the grader and so never unlock a hint. part: only
+    the attempts made on that task part (backend/task_parts.py)."""
+    query = ("SELECT created_at FROM submissions WHERE student_name = ? AND question_id = ? "
+             "AND COALESCE(exec_verdict, '') != 'rejected'")
+    params = [student_name, question_id]
+    if part is not None:
+        query += " AND COALESCE(part, 0) = ?"
+        params.append(part)
     with _lock:
         conn = _connect()
-        rows = conn.execute(
-            "SELECT created_at FROM submissions WHERE student_name = ? AND question_id = ? "
-            "AND COALESCE(exec_verdict, '') != 'rejected' ORDER BY created_at, id",
-            (student_name, question_id),
-        ).fetchall()
+        rows = conn.execute(query + " ORDER BY created_at, id", params).fetchall()
         conn.close()
     return [epoch_of(r["created_at"]) for r in rows]
 
