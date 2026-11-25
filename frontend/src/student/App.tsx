@@ -297,6 +297,10 @@ export default function App() {
   // The idle nudge from the last heartbeat, shown above the editor until the
   // student types or dismisses it.
   const [nudge, setNudge] = useState<string | null>(null);
+  // "Your lecturer released a new hint": shown when the status poll's release count
+  // goes up while this task is open (not for releases made before the page loaded).
+  const [releaseNotice, setReleaseNotice] = useState(false);
+  const releasesSeenRef = useRef<{ questionId: string; count: number } | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [statusText, setStatusText] = useState("");
@@ -640,6 +644,8 @@ export default function App() {
       languageRef.current = q.language;
       editedRef.current = false;
       setNudge(null);
+      setReleaseNotice(false);
+      releasesSeenRef.current = { questionId: q.id, count: q.hint_release?.count ?? 0 };
       setExample(q.example);
       setDurationSeconds(q.duration_seconds);
       const restored = loadDraft(draftKey(q.id, nameRef.current))?.code;
@@ -665,6 +671,19 @@ export default function App() {
       // A late joiner lands on a task that's already over: say so up front.
       setDoneDialogOpen(q.seconds_remaining <= 0);
       return;
+    }
+
+    const releases = q.hint_release?.count ?? 0;
+    const seen = releasesSeenRef.current;
+    if (!seen || seen.questionId !== q.id) {
+      releasesSeenRef.current = { questionId: q.id, count: releases };
+    } else if (releases > seen.count) {
+      seen.count = releases;
+      // Students who already passed aren't moved up, so they get no notice either.
+      if (phaseRef.current === "answering" && resultRef.current?.verdict !== "correct") {
+        setReleaseNotice(true);
+        void refreshHintState(q.id);
+      }
     }
 
     if (q.seconds_remaining <= 0 && phaseRef.current === "answering") {
@@ -1190,6 +1209,21 @@ export default function App() {
                   </p>
                   {exampleList}
                 </section>
+              )}
+
+              {releaseNotice && (
+                <div className="animate-fade-in-up rounded-lg bg-brand-50 px-4 py-3.5 ring-1 ring-brand-200" role="status">
+                  <Eyebrow className="text-brand-700">New hint</Eyebrow>
+                  <p className="mt-1.5 text-sm leading-relaxed text-brand-950">
+                    Your lecturer released a new hint.{" "}
+                    {result && result.verdict !== "correct"
+                      ? "It's in your result below."
+                      : "You'll see it with your next result."}
+                  </p>
+                  <Button variant="ghost" size="sm" className="mt-2 -ml-2 text-brand-700" onClick={() => setReleaseNotice(false)}>
+                    Got it
+                  </Button>
+                </div>
               )}
 
               {nudge && (

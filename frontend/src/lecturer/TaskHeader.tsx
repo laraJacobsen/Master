@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { ActivityStatus, QuestionRow, TimerEvent } from "../shared/types";
+import type { ActivityStatus, HintReleaseEntry, QuestionRow, TimerEvent } from "../shared/types";
 import { Menu } from "../shared/Menu";
 import type { MenuEntry } from "../shared/Menu";
 import { Button, Eyebrow, formatMMSS } from "../shared/ui";
@@ -41,8 +41,8 @@ export interface LiveHeroProps {
   showActivity: boolean;
   // Where the "scroll for more" cue jumps to.
   contentId: string;
-  // Hints released to everyone so far (null = not known yet), and releasing the next.
-  releasedHintLevel: number | null;
+  // "Release next hint" presses so far (null = not known yet), and releasing the next.
+  hintReleases: HintReleaseEntry[] | null;
   releasingHint: boolean;
   onReleaseHint: () => void;
   // The lecturer paused the timer (backend/task_timer.py).
@@ -87,7 +87,7 @@ export function LiveHero(props: LiveHeroProps) {
     tracks,
     showActivity,
     contentId,
-    releasedHintLevel,
+    hintReleases,
     releasingHint,
     onReleaseHint,
     paused,
@@ -181,18 +181,19 @@ export function LiveHero(props: LiveHeroProps) {
   // Releases the next hint to the whole class, whatever the task's hint policy. Only
   // while students are working; a quieter button than the main one beside it.
   const releaseButton =
-    controls && running && releasedHintLevel != null ? (
+    controls && running && hintReleases != null ? (
       <Button
         size="lg"
         variant="secondary"
         onClick={onReleaseHint}
         disabled={releasingHint || advancing}
         className="border-white/30 bg-white/10 text-white shadow-none hover:bg-white/20 active:bg-white/25 focus-visible:outline-white"
-        title={`Every student gets at least hint ${releasedHintLevel + 1} from now on, whatever the task's hint settings.`}
+        title="Every student who hasn't passed moves up one hint, whatever the task's hint settings."
       >
-        Release hint {releasedHintLevel + 1}
+        Release next hint
       </Button>
     ) : null;
+  const lastRelease = hintReleases?.at(-1) ?? null;
 
   // White text on the band both while running (purple) and once ended (deep purple).
   const onBand = running || ended;
@@ -277,6 +278,11 @@ export function LiveHero(props: LiveHeroProps) {
               {menu}
             </div>
           </div>
+          {controls && lastRelease && (
+            <p className={cx("mt-3 text-[13px]", muted)} title={hintReleases?.map(releaseText).join("\n")}>
+              {releaseText(lastRelease)}
+            </p>
+          )}
           {advanceMessage && (
             <p className={cx("mt-3 text-[13px] font-medium", onBand ? "text-white" : "text-red-600")}>{advanceMessage}</p>
           )}
@@ -473,6 +479,15 @@ export function LiveHero(props: LiveHeroProps) {
   );
 }
 
+function clockTime(sqliteTs: string): string {
+  return new Date(sqliteTs.replace(" ", "T") + "Z").toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function releaseText(r: HintReleaseEntry): string {
+  const moved = r.students_moved != null ? ` · ${r.students_moved} student${r.students_moved === 1 ? "" : "s"} moved up a hint` : "";
+  return `Hint release ${r.number} at ${clockTime(r.created_at)}${moved}`;
+}
+
 // How much "+N min" adds; the lecturer picks it from the chevron menu and it's remembered.
 const EXTEND_CHOICES = [1, 2, 5] as const;
 const EXTEND_KEY = "lecturer.extendMinutes";
@@ -491,7 +506,7 @@ const ON_BAND_SECONDARY =
   "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white disabled:cursor-not-allowed disabled:opacity-50";
 
 function eventText(e: TimerEvent): string {
-  const at = new Date(e.created_at.replace(" ", "T") + "Z").toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const at = clockTime(e.created_at);
   switch (e.action) {
     case "extend":
       return `+${Math.round((e.delta_seconds ?? 0) / 60)} min at ${at}`;

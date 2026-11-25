@@ -77,9 +77,12 @@ export function HintStatus({ state, hintTier, hintCeiling, onCountdownDone }: Hi
     <div className="mt-3 grid gap-1 border-t border-black/5 pt-3 text-[13px] leading-relaxed">
       {next && <p className="font-medium text-zinc-900">{next}</p>}
       {allUnlocked && <p className="text-zinc-600">You&apos;ve unlocked every hint for this kind of mistake.</p>}
-      {/* Only while the release is what got them their current hint. */}
-      {state.released_level > 0 && state.released_level >= state.level && (
-        <p className="text-zinc-600">Your lecturer released hint {state.released_level} to everyone.</p>
+      {state.released_level > 0 && (
+        <p className="text-zinc-600">
+          {state.released_level === 1
+            ? "One of your hints was released by your lecturer."
+            : `${state.released_level} of your hints were released by your lecturer.`}
+        </p>
       )}
       <p className="font-mono text-xs text-zinc-500 tabular-nums">{counts.join(" · ")}</p>
     </div>

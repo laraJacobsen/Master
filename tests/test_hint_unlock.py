@@ -81,6 +81,38 @@ def test_release_never_lowers_a_level():
     assert state(ATTEMPT, [], now=4, releases=[(1, 1), (2, 2)]).level == 2
 
 
+def test_a_bump_moves_each_student_up_one_tier_from_where_they_are():
+    # Same release at t=50, two students: one on hint 0, one already on hint 2.
+    assert state(ATTEMPT, [], now=60, releases=()).level == 0
+    s = hint_state(ATTEMPT, [], [], 60, bumps=[50])
+    assert (s.level, s.released_level) == (1, 1)
+    s = hint_state(ATTEMPT, [0, 1, 2], [], 60, bumps=[50])  # hint 2 before the release
+    assert (s.level, s.released_level) == (3, 1)
+
+
+def test_a_bump_ignores_free_attempts_and_restarts_the_wait():
+    s = hint_state(BOTH, [10], [], 50, bumps=[50])  # only the free attempt so far
+    assert s.level == 1
+    assert hint_state(BOTH, [10, 70], [], 70, bumps=[50]).level == 1  # 20 s after the release: too early
+    assert hint_state(BOTH, [10, 111], [], 111, bumps=[50]).level == 2
+
+
+def test_a_bump_skips_students_who_already_passed():
+    s = hint_state(ATTEMPT, [0, 10], [], 60, bumps=[50], passed_at=10)
+    assert (s.level, s.released_level) == (1, 0)
+    # Passing after the release doesn't undo it.
+    assert hint_state(ATTEMPT, [0], [], 60, bumps=[50], passed_at=55).level == 1
+
+
+def test_a_bump_only_counts_from_since():
+    # e.g. a task part that unlocked for the student after the release
+    assert hint_state(ATTEMPT, [], [], 60, bumps=[20, 50], since=30).level == 1
+
+
+def test_bumps_and_attempts_at_the_same_second_sort():
+    assert hint_state(ATTEMPT, [50, 51], [(50, 1)], 60, bumps=[50]).level >= 2
+
+
 # --- through the API ----------------------------------------------------------------
 
 FAILING = [  # what run_test_cases() returns: the example passes, the graded test doesn't
@@ -137,11 +169,13 @@ def test_lecturer_release_shows_the_next_hint_without_resubmitting(live):
     submit(client, qid, headers, "a, b = map(int, input().split())\nprint(a + b + 1)\n")
     before = client.get("/api/lecture/hint_state", params={"question_id": qid}, headers=headers).json()
     assert before["state"]["level"] == 0 and before["hint"]["hint_tier"] == 0
-    assert client.post(f"/api/lecturer/questions/{qid}/hint_release").json() == {"released_level": 1}
+    released = client.post(f"/api/lecturer/questions/{qid}/hint_release").json()
+    assert released["released_level"] == 1 and released["release"]["students_moved"] == 1
     after = client.get("/api/lecture/hint_state", params={"question_id": qid}, headers=headers).json()
     assert after["state"]["level"] == 1 and after["state"]["released_level"] == 1
     assert after["hint"]["hint_tier"] == 1 and after["hint"]["feedback"] != before["hint"]["feedback"]
-    assert client.get(f"/api/lecturer/questions/{qid}/hint_release").json() == {"released_level": 1}
+    listed = client.get(f"/api/lecturer/questions/{qid}/hint_release").json()
+    assert listed["released_level"] == 1 and [r["number"] for r in listed["releases"]] == [1]
 
 
 def test_release_only_while_live(live):
@@ -152,3 +186,44 @@ def test_release_only_while_live(live):
 
 def test_policy_defaults_apply_to_existing_rows():
     assert hint_policy.of_question({"hint_policy": None}) == hint_policy.DEFAULT
+
+
+def test_release_skips_passed_students_and_counts_who_it_moved(live, monkeypatch):
+    client, qid, headers = live
+    lecture_id = store.get_question_row(qid)["lecture_id"]
+    passing = [dict(r, passed=True, stdout=r["expected_stdout"] + "\n", status_description="Accepted", status_id=3)
+               for r in FAILING]
+    grace = {"X-Student-Token": store.join_student(lecture_id, "Grace")["token"]}
+    store.join_student(lecture_id, "Lin")  # joined, hasn't submitted yet
+    monkeypatch.setattr(main, "run_test_cases", lambda *a, **k: [dict(r) for r in passing])
+    assert submit(client, qid, grace, "a, b = map(int, input().split())\nprint(a + b)\n")["verdict"] == "correct"
+    monkeypatch.setattr(main, "run_test_cases", lambda *a, **k: [dict(r) for r in FAILING])
+    submit(client, qid, headers, "a, b = map(int, input().split())\nprint(a + b + 1)\n")
+    r = client.post(f"/api/lecturer/questions/{qid}/hint_release").json()
+    assert r["release"]["students_moved"] == 2  # Ada and Lin, not Grace
+    grace_state = client.get("/api/lecture/hint_state", params={"question_id": qid}, headers=grace).json()["state"]
+    assert grace_state["released_level"] == 0
+    ada = client.get("/api/lecture/hint_state", params={"question_id": qid}, headers=headers).json()["state"]
+    assert ada["level"] == 1 and ada["released_level"] == 1
+    # Every student page learns about it from the status poll.
+    assert client.get("/api/lecture/status").json()["question"]["hint_release"]["count"] == 1
+
+
+def test_release_twice_moves_up_twice(live):
+    client, qid, headers = live
+    submit(client, qid, headers, "a, b = map(int, input().split())\nprint(a + b + 1)\n")
+    client.post(f"/api/lecturer/questions/{qid}/hint_release")
+    client.post(f"/api/lecturer/questions/{qid}/hint_release")
+    state_now = client.get("/api/lecture/hint_state", params={"question_id": qid}, headers=headers).json()["state"]
+    assert state_now["level"] == 2 and state_now["released_level"] == 2
+
+
+def test_old_floor_releases_still_count(live):
+    client, qid, headers = live
+    with store._lock:
+        conn = store._connect()
+        conn.execute("INSERT INTO hint_releases (question_id, level) VALUES (?, 2)", (qid,))  # kind defaults to floor
+        conn.commit()
+        conn.close()
+    assert client.get("/api/lecture/hint_state", params={"question_id": qid}, headers=headers).json()["state"]["level"] == 2
+    assert client.get(f"/api/lecturer/questions/{qid}/hint_release").json()["released_level"] == 0

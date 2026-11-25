@@ -69,6 +69,8 @@ export interface LiveQuestion extends PublicQuestion {
   seconds_remaining: number;
   // The lecturer paused the timer (backend/task_timer.py): the countdown stands still.
   paused: boolean;
+  // "Release next hint to everyone" presses so far (the student page says so when it grows).
+  hint_release?: { count: number; last_at: string | null };
   // Test-graded tasks: the editor's files, name and size only (contents come from
   // GET /api/lecture/questions/{id}/workspace); null for stdout tasks.
   workspace?: WorkspaceEntry[] | null;
@@ -537,10 +539,21 @@ export interface TimerView {
   events: TimerEvent[];
 }
 
+// One "release next hint to everyone" press: every student who hadn't passed moved up a tier.
+export interface HintReleaseEntry {
+  created_at: string;
+  number: number;
+  // How many students it reached when it was made.
+  students_moved: number | null;
+}
+
 // GET/POST /api/lecturer/questions/{id}/hint_release
 export interface HintRelease {
-  // Every student has at least this many hints (0 = none released).
+  // Releases so far (0 = none).
   released_level: number;
+  releases: HintReleaseEntry[];
+  // POST only: the one just made.
+  release?: HintReleaseEntry;
 }
 
 // GET /api/lecturer/questions/{id}/progress
@@ -565,7 +578,7 @@ export interface HintStateView {
   // The next hint needs a new attempt (after the countdown, if there is one).
   needs_attempt: boolean;
   seconds_until_unlock: number | null;
-  // Hints the lecturer released to everyone (0 = none).
+  // Hints this student got from the lecturer's releases (0 = none).
   released_level: number;
   duplicates: number;
   // null unless the task shows a penalty counter.

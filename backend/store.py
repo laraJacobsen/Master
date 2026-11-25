@@ -312,8 +312,11 @@ def init_db():
             )
             """
         )
-        # The lecturer's "release next hint to everyone" (backend/hint_policy.py):
-        # from created_at on, every student on the task has at least `level` hints.
+        # The lecturer's "release next hint to everyone" (backend/hint_policy.py).
+        # kind 'bump' (now): every student who hasn't passed moves up one hint tier;
+        # `level` is the release's number (1, 2, ...) and students_moved how many it
+        # reached when it was made. kind 'floor' (rows from the first version): from
+        # created_at on, every student on the task has at least `level` hints.
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS hint_releases (
@@ -324,6 +327,11 @@ def init_db():
             )
             """
         )
+        release_columns = {row["name"] for row in conn.execute("PRAGMA table_info(hint_releases)")}
+        if "kind" not in release_columns:
+            conn.execute("ALTER TABLE hint_releases ADD COLUMN kind TEXT NOT NULL DEFAULT 'floor'")
+        if "students_moved" not in release_columns:
+            conn.execute("ALTER TABLE hint_releases ADD COLUMN students_moved INTEGER")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS raised_issues (
@@ -1361,33 +1369,89 @@ def duplicates(question_id: str, student_name: str = None) -> list:
 
 
 def hint_releases(question_id: str) -> list:
-    """[(epoch seconds, level)] of the lecturer's hint releases on a question, oldest first."""
+    """[(epoch seconds, level)] of the question's old-style "at least hint N" releases
+    (kind 'floor'), oldest first."""
     with _lock:
         conn = _connect()
         rows = conn.execute(
-            "SELECT created_at, level FROM hint_releases WHERE question_id = ? ORDER BY id", (question_id,)
+            "SELECT created_at, level FROM hint_releases WHERE question_id = ? AND kind = 'floor' ORDER BY id",
+            (question_id,),
         ).fetchall()
         conn.close()
     return [(epoch_of(r["created_at"]), r["level"]) for r in rows]
 
 
-MAX_RELEASED_HINT_LEVEL = 10
-
-
-def release_next_hint(question_id: str) -> int:
-    """Raises the question's released hint level by one (capped at
-    MAX_RELEASED_HINT_LEVEL) and returns it."""
+def hint_bumps(question_id: str) -> list:
+    """The question's "release next hint to everyone" presses, oldest first:
+    [{"created_at", "at" (epoch), "number", "students_moved"}]."""
     with _lock:
         conn = _connect()
-        current = conn.execute(
-            "SELECT COALESCE(MAX(level), 0) AS lv FROM hint_releases WHERE question_id = ?", (question_id,)
-        ).fetchone()["lv"]
-        level = min(current + 1, MAX_RELEASED_HINT_LEVEL)
-        if level > current:
-            conn.execute("INSERT INTO hint_releases (question_id, level) VALUES (?, ?)", (question_id, level))
-            conn.commit()
+        rows = conn.execute(
+            "SELECT created_at, level, students_moved FROM hint_releases WHERE question_id = ? AND kind = 'bump' "
+            "ORDER BY id",
+            (question_id,),
+        ).fetchall()
         conn.close()
-    return level
+    return [{"created_at": r["created_at"], "at": epoch_of(r["created_at"]), "number": r["level"],
+             "students_moved": r["students_moved"]} for r in rows]
+
+
+MAX_HINT_RELEASES = 10
+
+
+def release_next_hint(question_id: str, students_moved: int, now: float = None) -> dict | None:
+    """Records one "release next hint to everyone" press and returns it (as
+    hint_bumps() lists it), or None once MAX_HINT_RELEASES have been made."""
+    now = time.time() if now is None else now
+    with _lock:
+        conn = _connect()
+        count = conn.execute(
+            "SELECT COUNT(*) AS n FROM hint_releases WHERE question_id = ? AND kind = 'bump'", (question_id,)
+        ).fetchone()["n"]
+        if count >= MAX_HINT_RELEASES:
+            conn.close()
+            return None
+        conn.execute(
+            "INSERT INTO hint_releases (created_at, question_id, level, kind, students_moved) VALUES (?, ?, ?, 'bump', ?)",
+            (sqlite_ts(now), question_id, count + 1, students_moved),
+        )
+        conn.commit()
+        conn.close()
+    return {"created_at": sqlite_ts(now), "at": float(int(now)), "number": count + 1, "students_moved": students_moved}
+
+
+def first_correct_at(question_id: str, student_name: str):
+    """Epoch seconds of the student's first correct submission on the question, or None."""
+    with _lock:
+        conn = _connect()
+        row = conn.execute(
+            "SELECT MIN(created_at) AS t FROM submissions WHERE question_id = ? AND student_name = ? "
+            "AND verdict = 'correct'",
+            (question_id, student_name),
+        ).fetchone()
+        conn.close()
+    return epoch_of(row["t"]) if row and row["t"] else None
+
+
+def solved_names(question_id: str) -> set:
+    """Students with at least one correct submission on the question."""
+    with _lock:
+        conn = _connect()
+        rows = conn.execute(
+            "SELECT DISTINCT student_name FROM submissions WHERE question_id = ? AND verdict = 'correct'",
+            (question_id,),
+        ).fetchall()
+        conn.close()
+    return {r["student_name"] for r in rows}
+
+
+def submitter_names(question_id: str) -> set:
+    with _lock:
+        conn = _connect()
+        rows = conn.execute("SELECT DISTINCT student_name FROM submissions WHERE question_id = ?",
+                            (question_id,)).fetchall()
+        conn.close()
+    return {r["student_name"] for r in rows}
 
 
 def all_submissions(question_id: str = None) -> list:

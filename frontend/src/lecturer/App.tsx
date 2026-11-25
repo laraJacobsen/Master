@@ -10,6 +10,7 @@ import type {
   StudentActivity,
   SubmissionRow,
   TimerView,
+  HintReleaseEntry,
 } from "../shared/types";
 import {
   fetchActiveLecture,
@@ -128,7 +129,7 @@ export default function App() {
   // Who's typing / idle / away -- see ClassProgress and api_lecturer_question_activity.
   const [activity, setActivity] = useState<StudentActivity[]>([]);
   // Hints released to the whole class on this task (null until loaded).
-  const [releasedHint, setReleasedHint] = useState<number | null>(null);
+  const [hintReleases, setHintReleases] = useState<HintReleaseEntry[] | null>(null);
   const [releasingHint, setReleasingHint] = useState(false);
   // Issues whose code is expanded inline (by issueKey), plus any submissions
   // an open issue needed that weren't in the polled list -- see toggleIssue.
@@ -415,12 +416,12 @@ export default function App() {
   useEffect(() => {
     if (!QUESTION_ID) return;
     if (MOCK) {
-      setReleasedHint(0);
+      setHintReleases([]);
       return;
     }
     fetchHintRelease(QUESTION_ID)
-      .then((r) => setReleasedHint(r.released_level))
-      .catch(() => setReleasedHint(0));
+      .then((r) => setHintReleases(r.releases))
+      .catch(() => setHintReleases([]));
   }, []);
 
   // Ticks the "Time remaining" banner once a second, anchored to the
@@ -475,21 +476,21 @@ export default function App() {
     }
   }
 
-  // "End task now" -- runs this task's timer out early (everyone's answered,
-  // short on time, ...). Lands on the same "time's up" state as a timer that
-  // ran out by itself: students go to their waiting screen and the lecturer
-  // can show them examples before clicking "Next task".
+  // "Release next hint to everyone": every student who hasn't passed moves up a tier.
   async function handleReleaseHint() {
     if (!QUESTION_ID) return;
     if (MOCK) {
-      setReleasedHint((lv) => (lv ?? 0) + 1);
+      toast("Mock mode: releasing a hint doesn't do anything here.");
       return;
     }
     setReleasingHint(true);
     try {
-      const { released_level } = await releaseHint(QUESTION_ID);
-      setReleasedHint(released_level);
-      toast(`Hint ${released_level} released to everyone`);
+      const { releases, release } = await releaseHint(QUESTION_ID);
+      setHintReleases(releases);
+      if (release) {
+        const n = release.students_moved ?? 0;
+        toast(`Hint release ${release.number}: ${n} student${n === 1 ? "" : "s"} moved up a hint`);
+      }
     } catch (e) {
       toast(e instanceof Error ? e.message : "Could not release the hint.", "danger");
     } finally {
@@ -516,6 +517,10 @@ export default function App() {
     }
   }
 
+  // "End task now" -- runs this task's timer out early (everyone's answered,
+  // short on time, ...). Lands on the same "time's up" state as a timer that
+  // ran out by itself: students go to their waiting screen and the lecturer
+  // can show them examples before clicking "Next task".
   async function handleEndTaskNow() {
     if (!QUESTION_ID) return;
     if (MOCK) {
@@ -908,7 +913,7 @@ export default function App() {
           tracks={tracks}
           showActivity={taskRunning}
           contentId="live-content"
-          releasedHintLevel={releasedHint}
+          hintReleases={hintReleases}
           releasingHint={releasingHint}
           onReleaseHint={() => void handleReleaseHint()}
           paused={timer?.view.paused ?? false}

@@ -1311,6 +1311,9 @@ def api_lecture_status():
             "started_at": question["started_at"],
             # The server's count (backend/task_timer.py): pages only display it.
             **task_timer.view(question, time.time()),
+            # "Release next hint to everyone" presses so far, so every student page can
+            # say "Your lecturer released a new hint" when the count goes up.
+            "hint_release": _hint_release_summary(question["id"]),
         },
         # What the lecturer is showing the class: the screen queue's current
         # entry (aggregation.shown_examples()) -- only once time is up, so no
@@ -1323,6 +1326,11 @@ def api_lecture_status():
         # (its <meta name="app-build">) runs old code and reloads -- see frontend_build().
         "build": frontend_build(),
     }
+
+
+def _hint_release_summary(question_id: str) -> dict:
+    releases = store.hint_bumps(question_id)
+    return {"count": len(releases), "last_at": releases[-1]["created_at"] if releases else None}
 
 
 def _task_number(question: dict) -> int | None:
@@ -1465,22 +1473,40 @@ def api_lecture_hint_state(question_id: str, student: dict = Depends(_student)):
 
 @app.get("/api/lecturer/questions/{question_id}/hint_release")
 def api_lecturer_hint_release(question_id: str):
+    """The task's "release next hint" presses so far: when, and how many students each moved up."""
     if not store.get_question_row(question_id):
         raise HTTPException(status_code=404, detail="Not found")
-    releases = store.hint_releases(question_id)
-    return {"released_level": max((lv for _, lv in releases), default=0)}
+    releases = store.hint_bumps(question_id)
+    return {"released_level": len(releases), "releases": releases}
+
+
+def _students_without_a_pass(question: dict) -> set:
+    """Who a hint release reaches now: everyone in the lecture or with a submission on
+    the task, minus those who already passed it."""
+    names = store.submitter_names(question["id"])
+    if question.get("lecture_id") is not None:
+        names |= set(store.joined_names(question["lecture_id"]))
+    return names - store.solved_names(question["id"])
 
 
 @app.post("/api/lecturer/questions/{question_id}/hint_release")
 def api_lecturer_release_hint(question_id: str):
-    """"Release next hint to everyone": from now on every student on the task has at
-    least one more hint, whatever the task's hint policy (backend/hint_policy.py)."""
+    """"Release next hint to everyone": every student who hasn't passed the task moves
+    up one hint tier from wherever they are, whatever the task's hint policy
+    (backend/hint_policy.py's bumps). Students see a notice on their next status poll."""
     question = store.get_question_row(question_id)
     if not question:
         raise HTTPException(status_code=404, detail="Not found")
-    if question["status"] != "live":
+    if question["status"] != "live" or _seconds_remaining(question) <= 0:
         raise HTTPException(status_code=409, detail="Hints can only be released while the task is running.")
-    return {"released_level": store.release_next_hint(question_id)}
+    release = store.release_next_hint(question_id, len(_students_without_a_pass(question)))
+    if release is None:
+        raise HTTPException(status_code=409,
+                            detail=f"This task has had {store.MAX_HINT_RELEASES} releases already.")
+    log.info("hint release %s on %s: %s students moved up", release["number"], question_id,
+                release["students_moved"])
+    releases = store.hint_bumps(question_id)
+    return {"released_level": release["number"], "release": release, "releases": releases}
 
 
 @app.post("/api/lecture/join")
@@ -1651,7 +1677,11 @@ def _hint_state_now(question: dict, student_name: str, attempt_at: float | None 
     if attempt_at is not None:
         times.append(attempt_at)
     now = attempt_at if attempt_at is not None else time.time()
-    return hint_policy.hint_state(hint_policy.of_question(question), times, store.hint_releases(question["id"]), now)
+    return hint_policy.hint_state(
+        hint_policy.of_question(question), times, store.hint_releases(question["id"]), now,
+        bumps=[b["at"] for b in store.hint_bumps(question["id"])],
+        passed_at=store.first_correct_at(question["id"], student_name),
+    )
 
 
 def _hint_state_view(question: dict, state: hint_policy.HintState, student_name: str) -> dict:
