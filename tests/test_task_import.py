@@ -36,7 +36,9 @@ def zip_dir(path: str) -> bytes:
 def test_example_task_loads():
     spec = tf.load_task_dir(EXAMPLE)
     assert spec.grading == "tests" and spec.editable == ["solution.py"]
-    assert len(spec.files_with_role("test")) == 1 and len(spec.files_with_role("hidden_test")) == 1
+    assert len(spec.files_with_role("test")) == 2 and len(spec.files_with_role("hidden_test")) == 2
+    assert [p["title"] for p in spec.parts] == ["Load the sales", "Revenue per region"]
+    assert spec.parts_unlock == "sequential"
     assert spec.extra_packages == ["pandas"]
 
 
@@ -169,10 +171,10 @@ def fake_runner(failing_by_code):
     """run_tests stand-in: every test passes unless the solution's text is in
     failing_by_code, which says which tests that code fails."""
     from backend.task_runner import TestResult
-    names = [("tests/test_sales.py", "test_revenue_column", "visible"),
-             ("tests/test_sales.py", "test_largest_region_first", "visible"),
-             ("hidden_tests/test_sales_hidden.py", "test_missing_units_count_as_zero", "hidden"),
-             ("hidden_tests/test_sales_hidden.py", "test_uses_the_dataframe_it_is_given", "hidden")]
+    names = [("tests/test_load.py", "test_revenue_column", "visible"),
+             ("tests/test_region.py", "test_largest_region_first", "visible"),
+             ("hidden_tests/test_load_hidden.py", "test_missing_units_count_as_zero", "hidden"),
+             ("hidden_tests/test_region_hidden.py", "test_uses_the_dataframe_it_is_given", "hidden")]
 
     def run(task, files, include_hidden=True):
         failing = failing_by_code.get(files.get("solution.py"), set())
@@ -214,7 +216,7 @@ def test_wrong_solutions_never_reach_students():
     from backend import main
     q = {**ti.question_fields(tf.load_task_dir(EXAMPLE)), "status": "live"}
     paths = [f["path"] for f in main._workspace(q, with_content=True)]
-    assert paths == ["solution.py", "tests/test_sales.py", "data/sales.csv"]
+    assert paths == ["solution.py", "tests/test_load.py", "tests/test_region.py", "data/sales.csv"]
     from backend import task_runner
     assert not any("wrong" in p for p in task_runner.sandbox_files(q, {}, include_hidden=True))
 
@@ -285,5 +287,5 @@ def test_workspace_only_for_tasks_that_ran():
     for status, code in (("draft", 404), ("skipped", 404), ("live", 200), ("closed", 200)):
         store.update_question(qid, {"status": status})
         assert client.get(f"/api/lecture/questions/{qid}/workspace").status_code == code, status
-        assert client.get(f"/api/lecture/questions/{qid}/workspace/tests/test_sales.py").status_code == code, status
+        assert client.get(f"/api/lecture/questions/{qid}/workspace/tests/test_load.py").status_code == code, status
     store.delete_question(qid)

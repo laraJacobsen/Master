@@ -47,6 +47,15 @@ task.yaml (only title, description and language are required):
       interval_seconds: 60      #   the wait, for timer and both
       duplicate_similarity: 1.0 #   1 = only the same code (after normalising) doesn't count
       penalty: false            #   show students a penalty count (informational)
+    parts_unlock: sequential    # optional, with parts: sequential (B opens once A's visible
+                                # tests pass) | all (every part open from the start)
+    parts:                      # optional: scaffolded parts A, B, C... (backend/task_parts.py)
+      - title: Load the data    # each: title, optional description (shown once the part
+        description: |          # is open), tests, optional hints (else the task's hints)
+          Finish load_sales(path).
+        tests: [test_load.py]   # a test name, a file, or file::name; every test in
+      - title: Revenue per region   # exactly one part. stdout tasks: test folder names,
+        tests: [test_region.py, test_region_hidden.py]   # the example in part A
 
 Grading "stdout" is the app's original model, so a task created in the setup page can
 be exported and re-imported: each test is a folder with stdin.txt, expected_stdout.txt
@@ -81,7 +90,7 @@ from dataclasses import dataclass, field
 import yaml
 from packaging.requirements import InvalidRequirement, Requirement
 
-from backend import hint_policy
+from backend import hint_policy, task_parts
 
 # --- limits ----------------------------------------------------------------------------
 
@@ -119,6 +128,7 @@ _KNOWN_KEYS = {
     "id", "title", "description", "language", "grading", "editable", "time_limit_s",
     "memory_limit_mb", "test_timeout_s", "duration_minutes", "markers", "allowed_packages",
     "line_limit", "hints", "output_file", "wrong_solutions", "hidden_test_hints", "hint_policy",
+    "parts", "parts_unlock",
 }
 
 VERSIONS_ENV = os.path.join(os.path.dirname(__file__), "..", "runner", "judge0-python", "versions.env")
@@ -153,6 +163,7 @@ class StdoutCase:
     expected_stdout: str
     files: list = field(default_factory=list)  # [{"name", "content"}], like the app's test cases
     visible: bool = False
+    part: int = 0  # task parts: which part (0 = A) the case belongs to
 
 
 @dataclass
@@ -180,6 +191,10 @@ class TaskSpec:
     hint_policy: dict | None = None
     requirements: list[str] = field(default_factory=list)
     allowed_packages: list[str] = field(default_factory=list)
+    # Scaffolded parts (backend/task_parts.py): [{"title", "description", "tests", "hints"}],
+    # [] = no parts. "tests" holds selectors (test-graded) or case names (stdout).
+    parts: list[dict] = field(default_factory=list)
+    parts_unlock: str = "sequential"
     files: list[TaskFile] = field(default_factory=list)
     stdout_cases: list[StdoutCase] = field(default_factory=list)
 
@@ -400,6 +415,148 @@ def _pytest_test_names(source: str) -> list[str]:
             names += [n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                       and n.name.startswith("test")]
     return names
+
+
+def _pytest_test_ids(spec: TaskSpec) -> list[tuple[str, str]]:
+    """(pytest id, "visible"|"hidden") of every test in tests/ and hidden_tests/, as the
+    runner reports them ("tests/test_x.py::test_y", class tests "file::TestC::test_y")."""
+    out = []
+    for role, visibility in (("test", "visible"), ("hidden_test", "hidden")):
+        folder = _ROLE_DIRS[role]
+        for f in sorted(spec.files_with_role(role), key=lambda f: f.path):
+            if not (posixpath.basename(f.path).startswith("test_") and f.path.endswith(".py")):
+                continue
+            try:
+                tree = ast.parse(f.content)
+            except SyntaxError:
+                continue
+            prefix = f"{folder}/{f.path}"
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                    out.append((f"{prefix}::{node.name}", visibility))
+                elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                    out += [(f"{prefix}::{node.name}::{n.name}", visibility) for n in node.body
+                            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test")]
+    return out
+
+
+def _check_parts(spec: TaskSpec, meta: dict, problems: list[str]) -> None:
+    """task.yaml's parts: and parts_unlock: (backend/task_parts.py). Every test belongs to
+    exactly one part; under sequential unlocking each test-graded part needs a visible
+    test to unlock the next; a stdout task's example belongs to part A."""
+    raw = meta.get("parts")
+    unlock = meta.get("parts_unlock")
+    if raw is None:
+        if unlock is not None:
+            problems.append("task.yaml: parts_unlock only applies to a task with parts:.")
+        return
+    if unlock is not None and unlock not in task_parts.UNLOCK_MODES:
+        problems.append(f"task.yaml: parts_unlock must be one of {', '.join(task_parts.UNLOCK_MODES)} "
+                        f"(got {unlock!r}).")
+        unlock = None
+    spec.parts_unlock = unlock or "sequential"
+    example = ("parts:\n  - title: Load the data\n    tests: [test_revenue_column]\n"
+               "  - title: Revenue per region\n    tests: [test_region.py]")
+    if not isinstance(raw, list) or not raw:
+        problems.append(f"task.yaml: parts must be a list of parts, e.g.\n{example}")
+        return
+    if len(raw) > task_parts.MAX_PARTS:
+        problems.append(f"task.yaml: at most {task_parts.MAX_PARTS} parts (got {len(raw)}).")
+        return
+
+    parts = []
+    for i, p in enumerate(raw):
+        where = f"task.yaml: part {task_parts.key_of(i)}"
+        if not isinstance(p, dict):
+            problems.append(f"{where}: must be a mapping with title, tests and optionally description and hints.")
+            continue
+        unknown = sorted(set(p) - {"title", "description", "tests", "hints"})
+        if unknown:
+            problems.append(f"{where}: unknown key(s) {', '.join(map(str, unknown))} "
+                            f"(known: title, description, tests, hints).")
+        title = p.get("title")
+        if not isinstance(title, str) or not title.strip():
+            problems.append(f"{where}: title is required (text).")
+            title = ""
+        elif len(title.strip()) > task_parts.MAX_TITLE_CHARS:
+            problems.append(f"{where}: title is longer than {task_parts.MAX_TITLE_CHARS} characters.")
+        description = p.get("description", "")
+        if not isinstance(description, str):
+            problems.append(f"{where}: description must be text.")
+            description = ""
+        elif len(description) > task_parts.MAX_DESCRIPTION_CHARS:
+            problems.append(f"{where}: description is longer than {task_parts.MAX_DESCRIPTION_CHARS} characters.")
+        tests = p.get("tests")
+        if not isinstance(tests, list) or not tests or not all(isinstance(t, str) and t.strip() for t in tests):
+            problems.append(f"{where}: tests must be a non-empty list of test names, e.g. tests: [test_revenue_column].")
+            tests = []
+        hints = p.get("hints")
+        if hints is not None and (not isinstance(hints, list) or not all(isinstance(h, str) and h.strip() for h in hints)):
+            problems.append(f"{where}: hints must be a list of sentences.")
+            hints = None
+        parts.append({"title": title.strip(), "description": description.strip(),
+                      "tests": [t.strip() for t in tests], "hints": [h.strip() for h in hints] if hints else None})
+    if len(parts) != len(raw):
+        return
+    spec.parts = parts
+
+    if spec.grading == "tests":
+        ids = _pytest_test_ids(spec)
+        owner: dict[str, list[int]] = {tid: [] for tid, _ in ids}
+        for i, p in enumerate(parts):
+            for sel in p["tests"]:
+                hits = [tid for tid, _ in ids if task_parts.selector_matches(sel, tid)]
+                if not hits:
+                    problems.append(f"task.yaml: part {task_parts.key_of(i)} lists {sel!r}, which matches no test "
+                                    f"in tests/ or hidden_tests/.")
+                for tid in hits:
+                    if i not in owner[tid]:
+                        owner[tid].append(i)
+        for tid, _ in ids:
+            if not owner[tid]:
+                problems.append(f"{tid}: not in any part. Add it to one part's tests.")
+            elif len(owner[tid]) > 1:
+                keys = " and ".join(task_parts.key_of(i) for i in owner[tid])
+                problems.append(f"{tid}: in parts {keys}. A test belongs to one part.")
+        visibility = dict(ids)
+        for i, p in enumerate(parts):
+            mine = [tid for tid, _ in ids if owner[tid] == [i]]
+            if ids and not mine:
+                continue  # already reported as matching nothing
+            if spec.parts_unlock == "sequential" and i < len(parts) - 1 and not any(
+                visibility[t] == "visible" for t in mine
+            ):
+                problems.append(f"task.yaml: part {task_parts.key_of(i)} has no visible test, so students can't "
+                                f"unlock part {task_parts.key_of(i + 1)}. Give it a test in tests/, or use "
+                                f"parts_unlock: all.")
+        return
+
+    # stdout: tests are case folder names.
+    by_name = {c.name: c for c in spec.stdout_cases}
+    owner_s: dict[str, list[int]] = {name: [] for name in by_name}
+    for i, p in enumerate(parts):
+        for name in p["tests"]:
+            if name not in by_name:
+                problems.append(f"task.yaml: part {task_parts.key_of(i)} lists {name!r}, which isn't a test folder "
+                                f"(known: {', '.join(sorted(by_name)) or 'none'}).")
+            elif i not in owner_s[name]:
+                owner_s[name].append(i)
+    for name, case in by_name.items():
+        folder = "tests" if case.visible else "hidden_tests"
+        if not owner_s[name]:
+            problems.append(f"{folder}/{name}/: not in any part. Add it to one part's tests.")
+        elif len(owner_s[name]) > 1:
+            problems.append(f"{folder}/{name}/: in parts {' and '.join(task_parts.key_of(i) for i in owner_s[name])}. "
+                            f"A test belongs to one part.")
+        else:
+            case.part = owner_s[name][0]
+            if case.visible and case.part != 0:
+                problems.append(f"tests/{name}/: the example students see belongs to part A (it's listed in part "
+                                f"{task_parts.key_of(case.part)}). Describe a later part's example in its description.")
+    for i in range(len(parts)):
+        if not any(not c.visible and owner_s[c.name] == [i] for c in spec.stdout_cases):
+            problems.append(f"task.yaml: part {task_parts.key_of(i)} has no hidden test; with grading: stdout only "
+                            f"hidden tests are graded, so it could never be completed.")
 
 
 def _count_pytest_tests(source: str) -> int:
@@ -670,6 +827,7 @@ def parse_task(raw: dict[str, bytes], default_id: str = "task") -> TaskSpec:
         _load_stdout_cases(spec, problems)
     _check_wrong_solutions(spec, meta, problems)
     _check_hidden_test_hints(spec, meta, problems)
+    _check_parts(spec, meta, problems)
 
     if spec.language == "python":
         for f in spec.files:
@@ -827,6 +985,18 @@ def task_yaml(spec: TaskSpec) -> str:
         meta["output_file"] = spec.output_file
     if spec.hint_policy and hint_policy.from_dict(spec.hint_policy) != hint_policy.DEFAULT:
         meta["hint_policy"] = hint_policy.from_dict(spec.hint_policy).to_dict()
+    if spec.parts:
+        if spec.parts_unlock != "sequential":
+            meta["parts_unlock"] = spec.parts_unlock
+        meta["parts"] = []
+        for p in spec.parts:
+            part = {"title": p["title"]}
+            if p.get("description"):
+                part["description"] = p["description"]
+            part["tests"] = list(p["tests"])
+            if p.get("hints"):
+                part["hints"] = list(p["hints"])
+            meta["parts"].append(part)
 
     class _Dumper(yaml.SafeDumper):
         pass

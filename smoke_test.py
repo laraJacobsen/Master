@@ -630,8 +630,9 @@ def _run_test_graded_checks(client):
     assert status["question"]["grading_mode"] == "tests" and "build" in status
     ws = client.get(f"/api/lecture/questions/{qid}/workspace").json()["files"]
     assert [(f["path"], f["editable"]) for f in ws] == [
-        ("solution.py", True), ("tests/test_sales.py", False), ("data/sales.csv", False)]
-    for secret in ("hidden_tests/test_sales_hidden.py", "reference/solution.py", "wrong/forgot_fillna/solution.py"):
+        ("solution.py", True), ("tests/test_load.py", False), ("tests/test_region.py", False),
+        ("data/sales.csv", False)]
+    for secret in ("hidden_tests/test_load_hidden.py", "reference/solution.py", "wrong/forgot_fillna/solution.py"):
         assert client.get(f"/api/lecture/questions/{qid}/workspace/{secret}").status_code == 404, secret
     print("Test-graded task: workspace has no hidden tests, reference or wrong solutions   OK")
 

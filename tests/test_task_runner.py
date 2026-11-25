@@ -15,10 +15,10 @@ EXAMPLE = os.path.join(os.path.dirname(__file__), "fixtures", "pandas-sales-summ
 
 TASK = task_import.question_fields(task_format.load_task_dir(EXAMPLE))
 
-VISIBLE = ["tests/test_sales.py::test_revenue_column", "tests/test_sales.py::test_keeps_every_row",
-           "tests/test_sales.py::test_largest_region_first"]
-HIDDEN = ["hidden_tests/test_sales_hidden.py::test_missing_units_count_as_zero",
-          "hidden_tests/test_sales_hidden.py::test_uses_the_dataframe_it_is_given"]
+VISIBLE = ["tests/test_load.py::test_revenue_column", "tests/test_load.py::test_keeps_every_row",
+           "tests/test_region.py::test_largest_region_first"]
+HIDDEN = ["hidden_tests/test_load_hidden.py::test_missing_units_count_as_zero",
+          "hidden_tests/test_region_hidden.py::test_uses_the_dataframe_it_is_given"]
 EXPECTED = [{"id": i, "visibility": "visible"} for i in VISIBLE] + [{"id": i, "visibility": "hidden"} for i in HIDDEN]
 
 
@@ -99,7 +99,10 @@ def test_collection_error_fails_every_test_of_that_file_with_the_error():
 
 def test_collection_error_without_known_test_ids_reports_the_modules():
     rs = results("import_error", expected=None)
-    assert [r.id for r in rs] == ["tests/test_sales.py", "hidden_tests/test_sales_hidden.py"]
+    # The two modules that import load_sales fail to collect; test_region_hidden.py only
+    # imports revenue_by_region, so its test still runs (and passes).
+    assert [r.id for r in rs if r.outcome == "error"] == ["tests/test_load.py", "tests/test_region.py",
+                                                          "hidden_tests/test_load_hidden.py"]
     assert rs[0].message.startswith("ImportError: cannot import name 'load_sales'")
 
 
@@ -180,7 +183,7 @@ def test_class_tests_skips_and_xunit2_without_file_attribute():
 
 def test_unknown_reported_tests_are_dropped_and_missing_ones_error():
     xml = """<testsuites><testsuite>
-      <testcase classname="tests.test_sales" file="tests/test_sales.py" name="test_revenue_column"/>
+      <testcase classname="tests.test_load" file="tests/test_load.py" name="test_revenue_column"/>
       <testcase classname="tests.test_evil" file="tests/test_evil.py" name="test_free_pass"/>
     </testsuite></testsuites>"""
     rs = tr.assemble(xml, {"status_description": "Accepted", "exit_code": 0}, "", EXPECTED)
