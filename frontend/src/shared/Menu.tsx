@@ -22,12 +22,17 @@ export interface MenuProps {
   /** Non-interactive content at the top of the panel. */
   header?: ReactNode;
   className?: string;
+  /** Replaces the "..." trigger: its content and classes (e.g. the chevron of a split button). */
+  trigger?: ReactNode;
+  triggerClassName?: string;
+  /** Opens the panel to the left edge of the trigger instead of the right. */
+  align?: "left" | "right";
 }
 
 // A small "more actions" menu: keeps rarely used actions one click away
 // instead of on the page. Closes on Escape, an outside click, or a choice;
 // arrow keys move between items.
-export function Menu({ label, items, header, className }: MenuProps) {
+export function Menu({ label, items, header, className, trigger, triggerClassName, align = "right" }: MenuProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -78,18 +83,23 @@ export function Menu({ label, items, header, className }: MenuProps) {
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className={cx(
-          "grid size-9 place-items-center rounded-lg border border-zinc-200 bg-white text-zinc-600 transition-colors",
-          "hover:border-zinc-300 hover:bg-zinc-100 hover:text-zinc-900",
-          "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-500",
-          open && "border-zinc-300 bg-zinc-100 text-zinc-900",
-        )}
+        className={
+          triggerClassName ??
+          cx(
+            "grid size-9 place-items-center rounded-lg border border-zinc-200 bg-white text-zinc-600 transition-colors",
+            "hover:border-zinc-300 hover:bg-zinc-100 hover:text-zinc-900",
+            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-500",
+            open && "border-zinc-300 bg-zinc-100 text-zinc-900",
+          )
+        }
       >
-        <svg className="size-4" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-          <circle cx="3" cy="8" r="1.4" />
-          <circle cx="8" cy="8" r="1.4" />
-          <circle cx="13" cy="8" r="1.4" />
-        </svg>
+        {trigger ?? (
+          <svg className="size-4" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <circle cx="3" cy="8" r="1.4" />
+            <circle cx="8" cy="8" r="1.4" />
+            <circle cx="13" cy="8" r="1.4" />
+          </svg>
+        )}
       </button>
       {open && (
         <div
@@ -97,7 +107,10 @@ export function Menu({ label, items, header, className }: MenuProps) {
           role="menu"
           aria-label={label}
           onKeyDown={onPanelKey}
-          className="absolute top-full right-0 z-40 mt-2 w-64 origin-top-right animate-pop-in rounded-xl border border-zinc-200 bg-white p-1 shadow-xl shadow-zinc-950/5"
+          className={cx(
+            "absolute top-full z-40 mt-2 w-64 animate-pop-in rounded-xl border border-zinc-200 bg-white p-1 shadow-xl shadow-zinc-950/5",
+            align === "left" ? "left-0 origin-top-left" : "right-0 origin-top-right",
+          )}
         >
           {header && <div className="border-b border-zinc-100 px-3 pt-2 pb-3">{header}</div>}
           <div className={header ? "pt-1" : undefined}>

@@ -125,14 +125,25 @@ class HintState:
     needs_attempt: bool
     # When the timer part of the next unlock is satisfied (epoch seconds), else None.
     unlock_at: float | None
-    # The lecturer's released level (0 = none), already included in `level`.
+    # Hints the lecturer's releases gave this student, already included in `level`:
+    # the old "everyone has at least hint N" release's N, plus one per "+1 tier"
+    # release that reached them.
     released_level: int
 
 
 def hint_state(policy: HintPolicy, attempt_times: list[float], releases: list[tuple[float, int]],
-               now: float) -> HintState:
+               now: float, bumps: list[float] = (), passed_at: float | None = None,
+               since: float | None = None) -> HintState:
     """Replays a student's counted attempts (epoch seconds) and the lecturer's releases
-    ((time, level), "everyone has at least this hint from now on") in time order.
+    in time order. Two kinds of release:
+
+      releases  (time, level): "everyone has at least this hint from now on" (the
+                first version of the button; old rows keep meaning this)
+      bumps     times of "release next hint to everyone": each moves the student up
+                one tier from wherever they are, whatever the policy -- unless they had
+                already passed (passed_at: their first correct attempt) or hadn't
+                reached this stretch of work yet (since: e.g. when a task part
+                unlocked for them; None = from the start)
 
     - An attempt is eligible once the student has used their free attempts. The first
       eligible attempt unlocks hint 1 (whatever the mode), unless a release got there
@@ -147,7 +158,15 @@ def hint_state(policy: HintPolicy, attempt_times: list[float], releases: list[tu
       so the timer runs from it. It works regardless of free attempts.
     """
     interval = policy.interval_seconds
-    events = sorted([(t, 1, None) for t in attempt_times] + [(t, 0, lv) for t, lv in releases])
+    events = sorted(
+        [(t, 1, None) for t in attempt_times]
+        + [(t, 0, lv) for t, lv in releases]
+        + [(t, 0, "bump") for t in bumps
+           # A release in the very second a part opened came before it opened.
+           if (passed_at is None or t < passed_at) and (since is None or t > since)],
+        # Releases before attempts at the same second; never compare the payloads.
+        key=lambda e: (e[0], e[1]),
+    )
     level = 0
     last_unlock = None  # time of the last unlock
     tried_since = None  # time of the first eligible attempt after the last unlock
@@ -170,6 +189,10 @@ def hint_state(policy: HintPolicy, attempt_times: list[float], releases: list[tu
 
     for t, is_attempt, release_level in events:
         run_timer(t)
+        if not is_attempt and release_level == "bump":
+            released += 1
+            unlock(t)
+            continue
         if not is_attempt:
             released = max(released, release_level)
             if level < release_level:

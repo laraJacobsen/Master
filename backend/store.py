@@ -20,10 +20,11 @@ import re
 import secrets
 import sqlite3
 import threading
+import time
 from collections import defaultdict
 from datetime import datetime, timezone
 
-from backend import hint_policy
+from backend import hint_policy, task_timer
 
 DB_PATH = os.environ.get(
     "PROTOTYPE_DB_PATH",
@@ -76,6 +77,9 @@ def init_db():
             # student submitted (source_code then holds them joined, see
             # backend/task_import.join_files). NULL for a one-file submission.
             ("files", "TEXT"),
+            # Task parts (backend/task_parts.py): the part (0 = A) the student was on
+            # when they submitted. NULL = a submission from before parts, i.e. part A.
+            ("part", "INTEGER"),
         ):
             if column not in existing:
                 conn.execute(f"ALTER TABLE submissions ADD COLUMN {column} {sqltype}")
@@ -157,6 +161,26 @@ def init_db():
         # the folder's id), so a task exports back as it was imported.
         if "task_meta" not in existing_q_columns:
             conn.execute("ALTER TABLE questions ADD COLUMN task_meta TEXT")
+        # The lecturer's live timer controls (backend/task_timer.py): set while the
+        # timer is paused, and the seconds spent in earlier pauses.
+        if "paused_at" not in existing_q_columns:
+            conn.execute("ALTER TABLE questions ADD COLUMN paused_at TEXT")
+        if "paused_total_s" not in existing_q_columns:
+            conn.execute("ALTER TABLE questions ADD COLUMN paused_total_s INTEGER NOT NULL DEFAULT 0")
+        # Every change to a live task's timer, for the thesis: start, extend (+N s),
+        # pause, resume, end_now. seconds_remaining is what was left right after it.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS timer_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                question_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                delta_seconds INTEGER,
+                seconds_remaining INTEGER NOT NULL
+            )
+            """
+        )
         # A question that was already `live` before started_at existed (e.g.
         # an existing checkout's seeded sum-ints) would otherwise have no
         # timer zero-point -- backfill it to "now" so its countdown starts
@@ -291,8 +315,11 @@ def init_db():
             )
             """
         )
-        # The lecturer's "release next hint to everyone" (backend/hint_policy.py):
-        # from created_at on, every student on the task has at least `level` hints.
+        # The lecturer's "release next hint to everyone" (backend/hint_policy.py).
+        # kind 'bump' (now): every student who hasn't passed moves up one hint tier;
+        # `level` is the release's number (1, 2, ...) and students_moved how many it
+        # reached when it was made. kind 'floor' (rows from the first version): from
+        # created_at on, every student on the task has at least `level` hints.
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS hint_releases (
@@ -303,6 +330,11 @@ def init_db():
             )
             """
         )
+        release_columns = {row["name"] for row in conn.execute("PRAGMA table_info(hint_releases)")}
+        if "kind" not in release_columns:
+            conn.execute("ALTER TABLE hint_releases ADD COLUMN kind TEXT NOT NULL DEFAULT 'floor'")
+        if "students_moved" not in release_columns:
+            conn.execute("ALTER TABLE hint_releases ADD COLUMN students_moved INTEGER")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS raised_issues (
@@ -656,9 +688,12 @@ def start_question(question_id: str) -> None:
             raise LectureStateError("Open the lobby before starting the lecture.")
         conn.execute("UPDATE questions SET status = 'closed' WHERE status = 'live' AND id != ?", (question_id,))
         conn.execute(
-            "UPDATE questions SET status = 'live', started_at = ?, lecture_id = ? WHERE id = ?",
+            "UPDATE questions SET status = 'live', started_at = ?, lecture_id = ?, paused_at = NULL, "
+            "paused_total_s = 0 WHERE id = ?",
             (datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"), active["id"], question_id),
         )
+        duration = conn.execute("SELECT duration_seconds FROM questions WHERE id = ?", (question_id,)).fetchone()
+        _log_timer_event(conn, question_id, "start", None, duration["duration_seconds"] if duration else 0)
         conn.commit()
         conn.close()
 
@@ -684,20 +719,119 @@ def close_question(question_id: str) -> None:
     update_question(question_id, {"status": "closed"})
 
 
+class TimerError(ValueError):
+    """A timer change that doesn't apply now (task not running, already paused...)."""
+
+
+def _log_timer_event(conn, question_id: str, action: str, delta, remaining: int, now: float = None) -> None:
+    conn.execute(
+        "INSERT INTO timer_events (created_at, question_id, action, delta_seconds, seconds_remaining) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (sqlite_ts(now if now is not None else time.time()), question_id, action, delta, remaining),
+    )
+
+
+def change_timer(question_id: str, action: str, seconds: int = None, now: float = None) -> dict:
+    """The lecturer's live timer controls, done and logged in one transaction:
+
+      extend   add `seconds` to the running time (while running or paused, not once
+               time is up -- see the README's known limitations)
+      pause    freeze the countdown
+      resume   continue it
+      end_now  run it out now ("End task now"): what's left becomes 0, and a pause
+               ends, so the task takes the same "time's up" path as a timer that ran out
+
+    Returns the question row after the change. Raises TimerError when the change
+    doesn't apply (the task isn't live, time is already up, already paused...)."""
+    now = time.time() if now is None else now
+    with _lock:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT * FROM questions WHERE id = ?", (question_id,)).fetchone()
+            if not row:
+                raise TimerError("Not found")
+            q = dict(row)
+            if q["status"] != "live" or not q.get("started_at"):
+                raise TimerError("This task isn't running.")
+            left = task_timer.seconds_remaining(q, now)
+            if left <= 0:
+                raise TimerError("Time is already up for this task.")
+            paused = task_timer.is_paused(q)
+            delta = None
+            if action == "extend":
+                if not isinstance(seconds, int) or not (
+                    task_timer.MIN_EXTEND_SECONDS <= seconds <= task_timer.MAX_EXTEND_SECONDS
+                ):
+                    raise TimerError(f"Add between {task_timer.MIN_EXTEND_SECONDS} and "
+                                     f"{task_timer.MAX_EXTEND_SECONDS} seconds.")
+                if q["duration_seconds"] + seconds > task_timer.MAX_DURATION_SECONDS:
+                    raise TimerError("A task can run at most "
+                                     f"{task_timer.MAX_DURATION_SECONDS // 3600} hours.")
+                q["duration_seconds"] += seconds
+                delta = seconds
+            elif action == "pause":
+                if paused:
+                    raise TimerError("The timer is already paused.")
+                q["paused_at"] = sqlite_ts(now)
+            elif action == "resume":
+                if not paused:
+                    raise TimerError("The timer isn't paused.")
+                q["paused_total_s"] = (q.get("paused_total_s") or 0) + max(0, int(now - epoch_of(q["paused_at"])))
+                q["paused_at"] = None
+            elif action == "end_now":
+                if paused:
+                    q["paused_total_s"] = (q.get("paused_total_s") or 0) + max(0, int(now - epoch_of(q["paused_at"])))
+                    q["paused_at"] = None
+                used = int(task_timer.seconds_used(q, now))
+                delta = used - q["duration_seconds"]
+                q["duration_seconds"] = max(0, used)
+            else:
+                raise TimerError(f"Unknown timer action {action!r}.")
+            conn.execute(
+                "UPDATE questions SET duration_seconds = ?, paused_at = ?, paused_total_s = ? WHERE id = ?",
+                (q["duration_seconds"], q.get("paused_at"), q.get("paused_total_s") or 0, question_id),
+            )
+            _log_timer_event(conn, question_id, action, delta, task_timer.seconds_remaining(q, now), now)
+            conn.commit()
+        finally:
+            conn.close()
+    return get_question_row(question_id)
+
+
 def end_question_now(question_id: str) -> None:
-    """Runs a live question's timer out early (the lecturer's "End task now")
-    by shortening duration_seconds to the time already elapsed. Deliberately
-    not close_question(): the question stays live, so it goes through the
-    exact same "time's up" path as a timer that ran out on its own --
+    """Runs a live question's timer out early (the lecturer's "End task now").
+    Deliberately not close_question(): the question stays live, so it goes through
+    the exact same "time's up" path as a timer that ran out on its own --
     students' unsubmitted code gets auto-submitted, and "Show on full screen"
     examples reach their waiting screens. Moving on is still "Next task"."""
-    row = get_question_row(question_id)
-    if not row or row["status"] != "live" or not row.get("started_at"):
-        return
-    started = datetime.strptime(row["started_at"], "%Y-%m-%d %H:%M:%S")
-    elapsed = int((datetime.utcnow() - started).total_seconds())
-    if elapsed < row["duration_seconds"]:
-        update_question(question_id, {"duration_seconds": max(0, elapsed)})
+    try:
+        change_timer(question_id, "end_now")
+    except TimerError:
+        pass
+
+
+def last_timer_event_at(question_id: str, action: str):
+    """created_at of the question's latest timer event of this kind, or None."""
+    with _lock:
+        conn = _connect()
+        row = conn.execute(
+            "SELECT MAX(created_at) AS t FROM timer_events WHERE question_id = ? AND action = ?",
+            (question_id, action),
+        ).fetchone()
+        conn.close()
+    return row["t"] if row else None
+
+
+def timer_events(question_id: str) -> list:
+    """The question's timer log, oldest first."""
+    with _lock:
+        conn = _connect()
+        rows = conn.execute(
+            "SELECT created_at, action, delta_seconds, seconds_remaining FROM timer_events "
+            "WHERE question_id = ? ORDER BY id", (question_id,)
+        ).fetchall()
+        conn.close()
+    return [dict(r) for r in rows]
 
 
 def next_draft_question():
@@ -1127,8 +1261,8 @@ def save_submission(row: dict) -> int:
             INSERT INTO submissions
                 (student_name, question_id, language, source_code, attempt_number,
                  tests_passed, tests_total, verdict, error_type, exec_verdict,
-                 rejection_reason, feedback, discussion_point, raw_test_results, files, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))
+                 rejection_reason, feedback, discussion_point, raw_test_results, files, part, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))
             """,
             (
                 row["student_name"],
@@ -1146,6 +1280,7 @@ def save_submission(row: dict) -> int:
                 row["discussion_point"],
                 row["raw_test_results"],
                 json.dumps(row["files"]) if row.get("files") else None,
+                row.get("part"),
                 row.get("created_at"),
             ),
         )
@@ -1165,17 +1300,20 @@ def sqlite_ts(epoch: float) -> str:
     return datetime.fromtimestamp(int(epoch), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def counted_attempt_times(student_name: str, question_id: str) -> list:
+def counted_attempt_times(student_name: str, question_id: str, part: int = None) -> list:
     """Epoch seconds of the student's counted attempts on a question, oldest first:
     every stored submission except those rejected before running (empty code, too
-    long, ...), which never reach the grader and so never unlock a hint."""
+    long, ...), which never reach the grader and so never unlock a hint. part: only
+    the attempts made on that task part (backend/task_parts.py)."""
+    query = ("SELECT created_at FROM submissions WHERE student_name = ? AND question_id = ? "
+             "AND COALESCE(exec_verdict, '') != 'rejected'")
+    params = [student_name, question_id]
+    if part is not None:
+        query += " AND COALESCE(part, 0) = ?"
+        params.append(part)
     with _lock:
         conn = _connect()
-        rows = conn.execute(
-            "SELECT created_at FROM submissions WHERE student_name = ? AND question_id = ? "
-            "AND COALESCE(exec_verdict, '') != 'rejected' ORDER BY created_at, id",
-            (student_name, question_id),
-        ).fetchall()
+        rows = conn.execute(query + " ORDER BY created_at, id", params).fetchall()
         conn.close()
     return [epoch_of(r["created_at"]) for r in rows]
 
@@ -1238,33 +1376,89 @@ def duplicates(question_id: str, student_name: str = None) -> list:
 
 
 def hint_releases(question_id: str) -> list:
-    """[(epoch seconds, level)] of the lecturer's hint releases on a question, oldest first."""
+    """[(epoch seconds, level)] of the question's old-style "at least hint N" releases
+    (kind 'floor'), oldest first."""
     with _lock:
         conn = _connect()
         rows = conn.execute(
-            "SELECT created_at, level FROM hint_releases WHERE question_id = ? ORDER BY id", (question_id,)
+            "SELECT created_at, level FROM hint_releases WHERE question_id = ? AND kind = 'floor' ORDER BY id",
+            (question_id,),
         ).fetchall()
         conn.close()
     return [(epoch_of(r["created_at"]), r["level"]) for r in rows]
 
 
-MAX_RELEASED_HINT_LEVEL = 10
-
-
-def release_next_hint(question_id: str) -> int:
-    """Raises the question's released hint level by one (capped at
-    MAX_RELEASED_HINT_LEVEL) and returns it."""
+def hint_bumps(question_id: str) -> list:
+    """The question's "release next hint to everyone" presses, oldest first:
+    [{"created_at", "at" (epoch), "number", "students_moved"}]."""
     with _lock:
         conn = _connect()
-        current = conn.execute(
-            "SELECT COALESCE(MAX(level), 0) AS lv FROM hint_releases WHERE question_id = ?", (question_id,)
-        ).fetchone()["lv"]
-        level = min(current + 1, MAX_RELEASED_HINT_LEVEL)
-        if level > current:
-            conn.execute("INSERT INTO hint_releases (question_id, level) VALUES (?, ?)", (question_id, level))
-            conn.commit()
+        rows = conn.execute(
+            "SELECT created_at, level, students_moved FROM hint_releases WHERE question_id = ? AND kind = 'bump' "
+            "ORDER BY id",
+            (question_id,),
+        ).fetchall()
         conn.close()
-    return level
+    return [{"created_at": r["created_at"], "at": epoch_of(r["created_at"]), "number": r["level"],
+             "students_moved": r["students_moved"]} for r in rows]
+
+
+MAX_HINT_RELEASES = 10
+
+
+def release_next_hint(question_id: str, students_moved: int, now: float = None) -> dict | None:
+    """Records one "release next hint to everyone" press and returns it (as
+    hint_bumps() lists it), or None once MAX_HINT_RELEASES have been made."""
+    now = time.time() if now is None else now
+    with _lock:
+        conn = _connect()
+        count = conn.execute(
+            "SELECT COUNT(*) AS n FROM hint_releases WHERE question_id = ? AND kind = 'bump'", (question_id,)
+        ).fetchone()["n"]
+        if count >= MAX_HINT_RELEASES:
+            conn.close()
+            return None
+        conn.execute(
+            "INSERT INTO hint_releases (created_at, question_id, level, kind, students_moved) VALUES (?, ?, ?, 'bump', ?)",
+            (sqlite_ts(now), question_id, count + 1, students_moved),
+        )
+        conn.commit()
+        conn.close()
+    return {"created_at": sqlite_ts(now), "at": float(int(now)), "number": count + 1, "students_moved": students_moved}
+
+
+def first_correct_at(question_id: str, student_name: str):
+    """Epoch seconds of the student's first correct submission on the question, or None."""
+    with _lock:
+        conn = _connect()
+        row = conn.execute(
+            "SELECT MIN(created_at) AS t FROM submissions WHERE question_id = ? AND student_name = ? "
+            "AND verdict = 'correct'",
+            (question_id, student_name),
+        ).fetchone()
+        conn.close()
+    return epoch_of(row["t"]) if row and row["t"] else None
+
+
+def solved_names(question_id: str) -> set:
+    """Students with at least one correct submission on the question."""
+    with _lock:
+        conn = _connect()
+        rows = conn.execute(
+            "SELECT DISTINCT student_name FROM submissions WHERE question_id = ? AND verdict = 'correct'",
+            (question_id,),
+        ).fetchall()
+        conn.close()
+    return {r["student_name"] for r in rows}
+
+
+def submitter_names(question_id: str) -> set:
+    with _lock:
+        conn = _connect()
+        rows = conn.execute("SELECT DISTINCT student_name FROM submissions WHERE question_id = ?",
+                            (question_id,)).fetchall()
+        conn.close()
+    return {r["student_name"] for r in rows}
 
 
 def all_submissions(question_id: str = None) -> list:

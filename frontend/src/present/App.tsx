@@ -70,7 +70,10 @@ export default function App() {
   }, []);
 
   const question = status?.question ?? null;
-  const secondsRemaining = endMs != null ? Math.max(0, Math.ceil((endMs - now) / 1000)) : null;
+  // Paused: the server's count stands still, so the clock shows it as is.
+  const paused = !!question?.paused;
+  const secondsRemaining =
+    question && paused ? question.seconds_remaining : endMs != null ? Math.max(0, Math.ceil((endMs - now) / 1000)) : null;
   const timeUp = secondsRemaining === 0;
   const examples = status?.shown_examples ?? [];
   const position = status?.shown_position ?? null;
@@ -240,11 +243,13 @@ export default function App() {
                       timeUp && "ring-1 ring-red-200",
                     )}
                   >
-                    <Eyebrow className={cx("text-sm", timeUp && "text-red-600")}>{timeUp ? "Time's up" : "Time left"}</Eyebrow>
+                    <Eyebrow className={cx("text-sm", timeUp && "text-red-600", paused && !timeUp && "text-brand-700")}>
+                      {timeUp ? "Time's up" : paused ? "Paused" : "Time left"}
+                    </Eyebrow>
                     <div
                       className={cx(
                         "mt-3 font-mono text-[5.5rem] leading-none font-bold tracking-tight tabular-nums",
-                        timeUp ? "text-red-600" : "text-zinc-950",
+                        timeUp ? "text-red-600" : paused ? "text-zinc-400" : "text-zinc-950",
                       )}
                     >
                       {secondsRemaining != null ? formatMMSS(secondsRemaining) : "--:--"}

@@ -266,6 +266,12 @@ export default function App() {
   const [example, setExample] = useState<TestCase | null>(null);
   const [durationSeconds, setDurationSeconds] = useState<number | null>(null);
   const [secondsRemaining, setSecondsRemaining] = useState<number | null>(null);
+  // The lecturer paused the timer: the countdown stands still (editing still works).
+  const [paused, setPaused] = useState(false);
+  const pausedRef = useRef(false);
+  // The local countdown reached 0 and the server is being asked whether time is
+  // really up (the lecturer may have just added time) -- see the countdown below.
+  const confirmingTimeUpRef = useRef(false);
 
   // The name typed on the join screen (see JOIN_NAME_KEY) -- fixed for the
   // rest of the lecture, so submissions, the activity heartbeat and the
@@ -291,6 +297,10 @@ export default function App() {
   // The idle nudge from the last heartbeat, shown above the editor until the
   // student types or dismisses it.
   const [nudge, setNudge] = useState<string | null>(null);
+  // "Your lecturer released a new hint": shown when the status poll's release count
+  // goes up while this task is open (not for releases made before the page loaded).
+  const [releaseNotice, setReleaseNotice] = useState(false);
+  const releasesSeenRef = useRef<{ questionId: string; count: number } | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [statusText, setStatusText] = useState("");
@@ -534,6 +544,21 @@ export default function App() {
     performSubmit(qId, trimmedCode);
   }
 
+  // The local countdown reached 0. The server keeps the time, and the lecturer may
+  // have added some since the last poll, so ask it before auto-submitting: the
+  // status reply goes through applyStatus, which ends the task only if the server
+  // says time is up. Unreachable server: end it here, as before.
+  function confirmTimeUp(qId: string) {
+    if (autoSubmittedRef.current || confirmingTimeUpRef.current) return;
+    confirmingTimeUpRef.current = true;
+    fetchLectureStatus()
+      .then(applyStatus)
+      .catch(() => handleTimeUp(qId))
+      .finally(() => {
+        confirmingTimeUpRef.current = false;
+      });
+  }
+
   function applyStatus(status: LectureStatus) {
     // The page was updated on the server while this tab was open: reload to the new
     // code. The code being written is safe (autosaved, and flushed on pagehide); wait
@@ -587,6 +612,10 @@ export default function App() {
 
     const q = status.question;
     setSecondsRemaining(q.seconds_remaining);
+    // Extensions change the duration too (the time bar's 100 %).
+    setDurationSeconds(q.duration_seconds);
+    pausedRef.current = !!q.paused;
+    setPaused(!!q.paused);
     setFiles(q.files ?? []);
     setOutputFile(q.output_file ?? null);
 
@@ -615,6 +644,8 @@ export default function App() {
       languageRef.current = q.language;
       editedRef.current = false;
       setNudge(null);
+      setReleaseNotice(false);
+      releasesSeenRef.current = { questionId: q.id, count: q.hint_release?.count ?? 0 };
       setExample(q.example);
       setDurationSeconds(q.duration_seconds);
       const restored = loadDraft(draftKey(q.id, nameRef.current))?.code;
@@ -640,6 +671,19 @@ export default function App() {
       // A late joiner lands on a task that's already over: say so up front.
       setDoneDialogOpen(q.seconds_remaining <= 0);
       return;
+    }
+
+    const releases = q.hint_release?.count ?? 0;
+    const seen = releasesSeenRef.current;
+    if (!seen || seen.questionId !== q.id) {
+      releasesSeenRef.current = { questionId: q.id, count: releases };
+    } else if (releases > seen.count) {
+      seen.count = releases;
+      // Students who already passed aren't moved up, so they get no notice either.
+      if (phaseRef.current === "answering" && resultRef.current?.verdict !== "correct") {
+        setReleaseNotice(true);
+        void refreshHintState(q.id);
+      }
     }
 
     if (q.seconds_remaining <= 0 && phaseRef.current === "answering") {
@@ -738,11 +782,12 @@ export default function App() {
   useEffect(() => {
     if (phase !== "answering") return;
     const t = window.setInterval(() => {
+      if (pausedRef.current) return; // the lecturer paused the timer
       setSecondsRemaining((prev) => {
         if (prev == null) return prev;
         const next = prev - 1;
         if (next <= 0 && questionIdRef.current) {
-          handleTimeUp(questionIdRef.current);
+          confirmTimeUp(questionIdRef.current);
         }
         return Math.max(0, next);
       });
@@ -1109,15 +1154,22 @@ export default function App() {
                 items={[<span className="capitalize">{language}</span>]}
               />
               {secondsRemaining != null && !locked && (
-                <span
-                  role="timer"
-                  aria-label="Time left"
-                  className={cx(
-                    "font-mono text-xl font-semibold tracking-tight tabular-nums",
-                    lowTime ? "text-red-600" : "text-zinc-950",
+                <span className="flex items-baseline gap-2">
+                  {paused && (
+                    <span className="rounded-md bg-brand-50 px-1.5 py-0.5 text-[12px] font-semibold text-brand-700">
+                      Paused
+                    </span>
                   )}
-                >
-                  {formatMMSS(secondsRemaining)}
+                  <span
+                    role="timer"
+                    aria-label={paused ? "Time left (paused)" : "Time left"}
+                    className={cx(
+                      "font-mono text-xl font-semibold tracking-tight tabular-nums",
+                      paused ? "text-zinc-400" : lowTime ? "text-red-600" : "text-zinc-950",
+                    )}
+                  >
+                    {formatMMSS(secondsRemaining)}
+                  </span>
                 </span>
               )}
             </div>
@@ -1157,6 +1209,21 @@ export default function App() {
                   </p>
                   {exampleList}
                 </section>
+              )}
+
+              {releaseNotice && (
+                <div className="animate-fade-in-up rounded-lg bg-brand-50 px-4 py-3.5 ring-1 ring-brand-200" role="status">
+                  <Eyebrow className="text-brand-700">New hint</Eyebrow>
+                  <p className="mt-1.5 text-sm leading-relaxed text-brand-950">
+                    Your lecturer released a new hint.{" "}
+                    {result && result.verdict !== "correct"
+                      ? "It's in your result below."
+                      : "You'll see it with your next result."}
+                  </p>
+                  <Button variant="ghost" size="sm" className="mt-2 -ml-2 text-brand-700" onClick={() => setReleaseNotice(false)}>
+                    Got it
+                  </Button>
+                </div>
               )}
 
               {nudge && (

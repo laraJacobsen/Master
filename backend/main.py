@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from collections import defaultdict
@@ -48,7 +49,8 @@ from backend.aggregation import (
     session_summary,
     student_recap,
 )
-from backend import code_normalize, hint_policy, rate_limit, task_format, task_import, task_runner, test_files
+from backend import (code_normalize, hint_policy, rate_limit, task_format, task_import, task_parts, task_runner,
+                     task_timer, test_files)
 from backend.hint_ladder import clean_ladder, draft_hint_ladder
 from backend.ai_feedback import _traceback_for, judge_and_feedback
 from backend.judge0_client import Judge0Error, run_submission, run_test_cases
@@ -915,6 +917,39 @@ def api_lecturer_end_question_now(question_id: str):
     return store.get_question_row(question_id)
 
 
+class TimerChange(BaseModel):
+    action: str  # extend | pause | resume
+    seconds: int | None = None  # extend only
+
+
+def _timer_reply(question: dict) -> dict:
+    return {**task_timer.view(question, time.time()), "events": store.timer_events(question["id"])}
+
+
+@app.post("/api/lecturer/questions/{question_id}/timer")
+def api_lecturer_timer(question_id: str, req: TimerChange):
+    """The live dashboard's "+N min" and "Pause"/"Resume" (backend/task_timer.py). The
+    new time reaches students and the projector on their next status poll."""
+    if req.action not in ("extend", "pause", "resume"):
+        raise HTTPException(status_code=422, detail="action must be extend, pause or resume.")
+    try:
+        question = store.change_timer(question_id, req.action, req.seconds)
+    except store.TimerError as e:
+        if str(e) == "Not found":
+            raise HTTPException(status_code=404, detail="Not found")
+        raise HTTPException(status_code=409, detail=str(e))
+    return _timer_reply(question)
+
+
+@app.get("/api/lecturer/questions/{question_id}/timer")
+def api_lecturer_timer_state(question_id: str):
+    """The timer now and its log (every start, extension, pause, resume, end)."""
+    question = store.get_question_row(question_id)
+    if not question:
+        raise HTTPException(status_code=404, detail="Not found")
+    return _timer_reply(question)
+
+
 @app.get("/api/lecturer/questions/{question_id}/shown_submissions")
 def api_lecturer_shown_submissions(question_id: str):
     """Ids of the single submissions the lecturer is showing the class (see
@@ -1214,11 +1249,7 @@ def api_lecture_recap(student: dict = Depends(_student)):
 
 
 def _seconds_remaining(question: dict) -> int:
-    if not question.get("started_at"):
-        return question["duration_seconds"]
-    started = datetime.strptime(question["started_at"], "%Y-%m-%d %H:%M:%S")
-    elapsed = (datetime.utcnow() - started).total_seconds()
-    return max(0, int(question["duration_seconds"] - elapsed))
+    return task_timer.seconds_remaining(question, time.time())
 
 
 @app.get("/api/build")
@@ -1280,7 +1311,15 @@ def api_lecture_status():
             ],
             "duration_seconds": question["duration_seconds"],
             "started_at": question["started_at"],
-            "seconds_remaining": _seconds_remaining(question),
+            # The server's count (backend/task_timer.py): pages only display it.
+            **task_timer.view(question, time.time()),
+            # "Release next hint to everyone" presses so far, so every student page can
+            # say "Your lecturer released a new hint" when the count goes up.
+            "hint_release": _hint_release_summary(question["id"]),
+            # Task parts: titles only (descriptions come per student from
+            # /api/lecture/parts, once a part is open for them); None without parts.
+            "parts": [{"key": p.key, "title": p.title} for p in task_parts.parts_of(question)]
+            if task_parts.has_parts(question) else None,
         },
         # What the lecturer is showing the class: the screen queue's current
         # entry (aggregation.shown_examples()) -- only once time is up, so no
@@ -1293,6 +1332,11 @@ def api_lecture_status():
         # (its <meta name="app-build">) runs old code and reloads -- see frontend_build().
         "build": frontend_build(),
     }
+
+
+def _hint_release_summary(question_id: str) -> dict:
+    releases = store.hint_bumps(question_id)
+    return {"count": len(releases), "last_at": releases[-1]["created_at"] if releases else None}
 
 
 def _task_number(question: dict) -> int | None:
@@ -1349,6 +1393,11 @@ def _workspace(question: dict, with_content: bool) -> list:
         }
         if with_content and f["role"] != "data":
             entry["content"] = f["content"]
+        if f["role"] == "test" and task_parts.has_parts(question):
+            # Which parts' tests the file holds, so the student page shows it once one is open.
+            ids = [t["id"] for t in (question.get("task_meta") or {}).get("test_ids") or []
+                   if t["id"].split("::", 1)[0] == path]
+            entry["parts"] = sorted({task_parts.key_of(task_parts.part_of_test(question, i)) for i in ids})
         out.append(entry)
     return out
 
@@ -1393,9 +1442,12 @@ def api_lecture_attempts(question_id: str, student: dict = Depends(_student)):
         raise HTTPException(status_code=404, detail="Not found")
     _check_student_question(student, question)
     name = student["student_name"]
+    parts = _parts_state(question, name) if task_parts.has_parts(question) else None
     return [
         {
             "id": row["id"],
+            # Task parts: the part the attempt was graded on ("A", ...); only with parts.
+            **({"part": task_parts.key_of(row.get("part") or 0)} if parts is not None else {}),
             "attempt_number": row["attempt_number"],
             # Rejected before running (empty, too long, ...): shown, but it didn't count.
             "counted": row.get("exec_verdict") != "rejected",
@@ -1408,12 +1460,25 @@ def api_lecture_attempts(question_id: str, student: dict = Depends(_student)):
             "feedback": row["feedback"],
             # Test-graded tasks: the visible tests' results and the hidden count.
             **(_student_test_view(json.loads(row.get("raw_test_results") or "[]"),
-                                  (question.get("task_meta") or {}).get("hidden_test_hints"))
+                                  (question.get("task_meta") or {}).get("hidden_test_hints"), question, parts)
                if question["grading_mode"] == "tests" else {}),
         }
         for row in store.all_submissions(question_id)
         if row["student_name"] == name
     ]
+
+
+@app.get("/api/lecture/parts")
+def api_lecture_parts(question_id: str, student: dict = Depends(_student)):
+    """The asking student's part list (backend/task_parts.py): titles, which are open
+    and done, descriptions of the open ones, the part they're on. null without parts."""
+    question = store.get_question_row(question_id)
+    if not question:
+        raise HTTPException(status_code=404, detail="Not found")
+    _check_student_question(student, question)
+    if not task_parts.has_parts(question):
+        return {"parts": None}
+    return {"parts": task_parts.student_view(question, _parts_state(question, student["student_name"]))}
 
 
 @app.get("/api/lecture/hint_state")
@@ -1429,28 +1494,46 @@ def api_lecture_hint_state(question_id: str, student: dict = Depends(_student)):
     state = _hint_state_now(question, name)
     return {
         "state": _hint_state_view(question, state, name),
-        "hint": _current_hint(question, store.latest_counted_submission(name, question_id), state.level),
+        "hint": _current_hint(question, store.latest_counted_submission(name, question_id), name),
     }
 
 
 @app.get("/api/lecturer/questions/{question_id}/hint_release")
 def api_lecturer_hint_release(question_id: str):
+    """The task's "release next hint" presses so far: when, and how many students each moved up."""
     if not store.get_question_row(question_id):
         raise HTTPException(status_code=404, detail="Not found")
-    releases = store.hint_releases(question_id)
-    return {"released_level": max((lv for _, lv in releases), default=0)}
+    releases = store.hint_bumps(question_id)
+    return {"released_level": len(releases), "releases": releases}
+
+
+def _students_without_a_pass(question: dict) -> set:
+    """Who a hint release reaches now: everyone in the lecture or with a submission on
+    the task, minus those who already passed it."""
+    names = store.submitter_names(question["id"])
+    if question.get("lecture_id") is not None:
+        names |= set(store.joined_names(question["lecture_id"]))
+    return names - store.solved_names(question["id"])
 
 
 @app.post("/api/lecturer/questions/{question_id}/hint_release")
 def api_lecturer_release_hint(question_id: str):
-    """"Release next hint to everyone": from now on every student on the task has at
-    least one more hint, whatever the task's hint policy (backend/hint_policy.py)."""
+    """"Release next hint to everyone": every student who hasn't passed the task moves
+    up one hint tier from wherever they are, whatever the task's hint policy
+    (backend/hint_policy.py's bumps). Students see a notice on their next status poll."""
     question = store.get_question_row(question_id)
     if not question:
         raise HTTPException(status_code=404, detail="Not found")
-    if question["status"] != "live":
+    if question["status"] != "live" or _seconds_remaining(question) <= 0:
         raise HTTPException(status_code=409, detail="Hints can only be released while the task is running.")
-    return {"released_level": store.release_next_hint(question_id)}
+    release = store.release_next_hint(question_id, len(_students_without_a_pass(question)))
+    if release is None:
+        raise HTTPException(status_code=409,
+                            detail=f"This task has had {store.MAX_HINT_RELEASES} releases already.")
+    log.info("hint release %s on %s: %s students moved up", release["number"], question_id,
+                release["students_moved"])
+    releases = store.hint_bumps(question_id)
+    return {"released_level": release["number"], "release": release, "releases": releases}
 
 
 @app.post("/api/lecture/join")
@@ -1527,6 +1610,16 @@ IDLE_NUDGE_MESSAGE = (
 )
 
 
+def _idle_seconds(activity_row: dict, question: dict) -> float:
+    """Seconds since the student last typed (or opened the task), not counting a
+    pause before the last resume: while the lecturer explains, nobody goes idle."""
+    since = activity_row["last_edit_at"] or activity_row["first_seen_at"]
+    resumed = store.last_timer_event_at(question["id"], "resume")
+    if resumed and resumed > since:  # same fixed-width UTC format, so text order is time order
+        since = resumed
+    return _seconds_since(since)
+
+
 def _seconds_since(sqlite_ts: str) -> float:
     then = datetime.strptime(sqlite_ts, "%Y-%m-%d %H:%M:%S")
     return (datetime.utcnow() - then).total_seconds()
@@ -1550,8 +1643,10 @@ def api_lecture_activity(req: ActivityRequest, student: dict = Depends(_student)
     ):
         return {"nudge": None}
     row = store.record_activity(req.question_id, student_name, req.edited)
+    if task_timer.is_paused(question):  # the lecturer is explaining: no nudges
+        return {"nudge": None}
     threshold = question["idle_nudge_seconds"]
-    idle_for = _seconds_since(row["last_edit_at"] or row["first_seen_at"])
+    idle_for = _idle_seconds(row, question)
     if (
         threshold > 0
         and idle_for >= threshold
@@ -1602,14 +1697,41 @@ async def api_submit(req: SubmitRequest, student: dict = Depends(_student)):
     return await anyio.to_thread.run_sync(_submit, req, student, limiter=_submit_limiter)
 
 
-def _hint_state_now(question: dict, student_name: str, attempt_at: float | None = None) -> hint_policy.HintState:
+def _parts_state(question: dict, student_name: str) -> task_parts.StudentParts:
+    """Where the student stands on the task's parts, from their counted submissions."""
+    rows = list(reversed(store.counted_submissions(student_name, question["id"])))
+    return task_parts.student_parts(question, rows, store.epoch_of)
+
+
+def _working_part(parts: task_parts.StudentParts) -> int:
+    """The part a student's hints are about now: the one they're on (the last once done)."""
+    return parts.current if parts.current is not None else parts.count - 1
+
+
+def _hint_state_now(question: dict, student_name: str, attempt_at: float | None = None,
+                    part: int | None = None, parts: task_parts.StudentParts | None = None) -> hint_policy.HintState:
     """The student's hint state on this question (backend/hint_policy.py). attempt_at:
-    a counted attempt being graded right now, not stored yet -- its own time is "now"."""
-    times = store.counted_attempt_times(student_name, question["id"])
+    a counted attempt being graded right now, not stored yet -- its own time is "now".
+
+    A task with parts has one hint ladder per part (backend/task_parts.py): only the
+    attempts made on `part` (default: the part they're on) count, and a lecturer's
+    release reaches the part from when it unlocked until the student completed it."""
+    now = attempt_at if attempt_at is not None else time.time()
+    bumps = [b["at"] for b in store.hint_bumps(question["id"])]
+    if task_parts.has_parts(question):
+        parts = parts or _parts_state(question, student_name)
+        part = _working_part(parts) if part is None else part
+        times = store.counted_attempt_times(student_name, question["id"], part)
+        since, passed_at = parts.unlocked_at[part], parts.completed_at[part]
+    else:
+        times = store.counted_attempt_times(student_name, question["id"])
+        since, passed_at = None, store.first_correct_at(question["id"], student_name)
     if attempt_at is not None:
         times.append(attempt_at)
-    now = attempt_at if attempt_at is not None else time.time()
-    return hint_policy.hint_state(hint_policy.of_question(question), times, store.hint_releases(question["id"]), now)
+    return hint_policy.hint_state(
+        hint_policy.of_question(question), times, store.hint_releases(question["id"]), now,
+        bumps=bumps, passed_at=passed_at, since=since,
+    )
 
 
 def _hint_state_view(question: dict, state: hint_policy.HintState, student_name: str) -> dict:
@@ -1617,6 +1739,7 @@ def _hint_state_view(question: dict, state: hint_policy.HintState, student_name:
     policy = hint_policy.of_question(question)
     left = None if state.unlock_at is None else max(1, int(state.unlock_at - time.time() + 0.999))
     return {
+        # The ladder this is about: hints are per part in a task with parts.
         "level": state.level,
         "counted_attempts": state.counted_attempts,
         "free_attempts_left": state.free_attempts_left,
@@ -1634,19 +1757,85 @@ def _hint_state_view(question: dict, state: hint_policy.HintState, student_name:
     }
 
 
-def _current_hint(question: dict, row: dict | None, level: int) -> dict | None:
+def _current_hint(question: dict, row: dict | None, student_name: str) -> dict | None:
     """The hint for the student's latest counted submission at the level unlocked now
     (a timer or the lecturer may have unlocked more since it was graded). None when
-    there's no such submission or it was correct."""
+    there's no such submission, it was correct, or the part it was about is done."""
     if not row or row["verdict"] == "correct":
         return None
     results = json.loads(row.get("raw_test_results") or "[]")
-    if question["grading_mode"] == "tests":
-        feedback = _tests_feedback(question, row["source_code"], results, level)
-    else:
-        feedback = _stdout_feedback(question, row["source_code"], results, level)
+    part = row.get("part") or 0
+    if task_parts.has_parts(question) and task_parts.part_results(question, results)[part].complete:
+        return None
+    level = _hint_state_now(question, student_name, part=part).level
+    feedback = _part_feedback(question, row["source_code"], results, level, part)
     return {"submission_id": row["id"], "feedback": feedback["feedback"],
             "hint_tier": feedback.get("hint_tier"), "hint_ceiling": feedback.get("hint_ceiling")}
+
+
+def _part_feedback(question: dict, source_code: str, test_results: list, hint_level: int, part: int) -> dict:
+    """The feedback for one part's tests (the whole task, without parts)."""
+    if question["grading_mode"] == "tests":
+        return _tests_feedback(question, source_code, test_results, hint_level, part)
+    return _stdout_feedback(question, source_code, test_results, hint_level, part)
+
+
+def _graded_part(question: dict, student_name: str, test_results: list, now: float, counted: bool):
+    """(parts before, the submission's part, its hint state, parts after) for a
+    submission that ran. Without parts: (None, 0, state, None). A near-duplicate
+    (counted=False) changes nothing, so "after" is "before"."""
+    if not task_parts.has_parts(question):
+        return None, 0, _hint_state_now(question, student_name, attempt_at=now if counted else None), None
+    before = _parts_state(question, student_name)
+    part = task_parts.submission_part(question, before, test_results)
+    state = _hint_state_now(question, student_name, attempt_at=now if counted else None, part=part, parts=before)
+    after = _parts_after(question, before, student_name, test_results, now) if counted else before
+    return before, part, state, after
+
+
+def _parts_reply(question: dict, part: int, after: task_parts.StudentParts | None) -> dict:
+    """What a submit reply says about parts: the part it was graded on, and the
+    student's part list now. Nothing for a task without parts."""
+    if after is None:
+        return {}
+    return {"part": task_parts.key_of(part), "parts": task_parts.student_view(question, after)}
+
+
+def _whole_task(question: dict, feedback: dict, test_results: list, part: int,
+                after: task_parts.StudentParts | None) -> dict:
+    """A part's feedback as the submission's result. Without parts, unchanged. With
+    parts: the pass counts cover every graded test, the task is correct only when every
+    part passes, and a finished part says so (and which part opened)."""
+    if not task_parts.has_parts(question):
+        return feedback
+    graded = test_results if question["grading_mode"] == "tests" else _graded(test_results)
+    out = {**feedback, "tests_passed": sum(1 for r in graded if r.get("passed")), "tests_total": len(graded)}
+    per_part = task_parts.part_results(question, test_results)
+    key = task_parts.key_of(part)
+    if per_part and all(pr.complete for pr in per_part):
+        out.update(verdict="correct", feedback=f"Every part passes: all {out['tests_total']} tests. Well done!",
+                   hint_tier=None, hint_ceiling=None)
+    elif per_part[part].complete:
+        nxt = after.current if after is not None else None
+        opened = f" Part {task_parts.key_of(nxt)} is open: read its description." if nxt is not None and nxt != part else ""
+        out.update(verdict="partially_correct", feedback=f"Part {key} done.{opened}", hint_tier=None, hint_ceiling=None)
+    else:
+        if out["verdict"] == "correct":
+            out["verdict"] = "partially_correct"
+        if re.match(r"\d+/\d+ (tests|test cases) passed", out["feedback"] or ""):
+            # The plain pass count (no hint yet) is about this part's tests only.
+            out["feedback"] = f"Part {key}: {out['feedback']}"
+    return out
+
+
+def _parts_after(question: dict, before: task_parts.StudentParts | None, student_name: str,
+                 test_results: list, now: float) -> task_parts.StudentParts | None:
+    """The student's part state once this counted submission is stored."""
+    if before is None:
+        return None
+    rows = list(reversed(store.counted_submissions(student_name, question["id"])))
+    rows.append({"created_at": store.sqlite_ts(now), "raw_test_results": test_results})
+    return task_parts.student_parts(question, rows, store.epoch_of)
 
 
 DUPLICATE_NOTICE = "Same code as your attempt #{n}, so it didn't count. Change something before resubmitting."
@@ -1682,15 +1871,19 @@ def _same_code_reply(question: dict, student_name: str, earlier: dict, source_co
                      files: dict | None, now: float) -> dict:
     """A resubmission of identical code: not run, not counted. The student gets the
     earlier attempt's result again, with the hint at the level they're at now."""
-    state = _hint_state_now(question, student_name)
+    part = earlier.get("part") or 0
+    parts = _parts_state(question, student_name) if task_parts.has_parts(question) else None
+    state = _hint_state_now(question, student_name, part=part, parts=parts)
     results = json.loads(earlier.get("raw_test_results") or "[]")
+    feedback = _whole_task(question, _part_feedback(question, earlier["source_code"], results, state.level, part),
+                           results, part, parts)
     if question["grading_mode"] == "tests":
-        feedback = _tests_feedback(question, earlier["source_code"], results, state.level)
         extra = {"traceback": None, "hidden_crash": False, "hidden_error": None,
-                 **_student_test_view(results, (question.get("task_meta") or {}).get("hidden_test_hints"))}
+                 **_student_test_view(results, (question.get("task_meta") or {}).get("hidden_test_hints"),
+                                      question, parts)}
     else:
-        feedback = _stdout_feedback(question, earlier["source_code"], results, state.level)
         extra = _student_error_output(results, feedback)
+    extra.update(_parts_reply(question, part, parts))
     store.save_duplicate({
         "student_name": student_name, "question_id": question["id"], "kind": "same",
         "duplicate_of": earlier["id"], "similarity": 1.0, "source_code": source_code, "files": files,
@@ -1730,19 +1923,25 @@ def _similar_code_reply(question: dict, student_name: str, near: tuple, reply: d
     return reply
 
 
-def _stdout_feedback(question: dict, source_code: str, test_results: list, hint_level: int) -> dict:
+def _stdout_feedback(question: dict, source_code: str, test_results: list, hint_level: int, part: int = 0) -> dict:
     """judge_and_feedback() for a stdout task, plus the two issue types decided here
     (missing output file, hard-coded output). Used when a submission is graded and
-    again when its hint is shown at a level unlocked later (timer, lecturer release)."""
+    again when its hint is shown at a level unlocked later (timer, lecturer release).
+    part: a task with parts is judged on that part's graded tests only, with its hints."""
+    graded = _graded(test_results)
+    if task_parts.has_parts(question):
+        in_part = task_parts.result_parts(question, test_results)
+        graded = [r for i, (r, p) in enumerate(zip(test_results, in_part))
+                  if p == part and (i > 0 or len(test_results) == 1)]
     try:
         feedback = judge_and_feedback(
             question["prompt"],
             source_code,
-            _graded(test_results),
+            graded,
             language=question["language"],
             hint_level=hint_level,
-            hint_ladder=question.get("hint_ladder"),
-            example_result=test_results[0] if test_results else None,
+            hint_ladder=task_parts.hint_ladder_of(question, part),
+            example_result=test_results[0] if test_results and part == 0 else None,
             output_file=question.get("output_file"),
         )
     except Exception:
@@ -1752,7 +1951,7 @@ def _stdout_feedback(question: dict, source_code: str, test_results: list, hint_
     # the file the task asks for -- its own issue type, with feedback that says
     # so instead of a wrong-answer hint about output it never wrote.
     output_file = question.get("output_file")
-    failing = next((r for r in _graded(test_results) if not r["passed"]), None)
+    failing = next((r for r in graded if not r["passed"]), None)
     if (
         output_file
         and failing is not None
@@ -1870,14 +2069,16 @@ def _submit(req: SubmitRequest, student: dict):
         # code failing, which is a normal 200 response below.
         raise _runner_unavailable(e)
 
-    state = _hint_state_now(question, student_name, attempt_at=None if near else now)
-    feedback = _stdout_feedback(question, req.source_code, test_results, state.level)
+    before, part, state, after = _graded_part(question, student_name, test_results, now, counted=not near)
+    feedback = _whole_task(question, _stdout_feedback(question, req.source_code, test_results, state.level, part),
+                           test_results, part, after)
     if near:
         return _similar_code_reply(question, student_name, near, {
             "tests_passed": feedback["tests_passed"], "tests_total": feedback["tests_total"],
             "verdict": feedback["verdict"], "feedback": feedback["feedback"],
             "hint_tier": feedback.get("hint_tier"), "hint_ceiling": feedback.get("hint_ceiling"),
             "hint_state": _hint_state_view(question, state, student_name), **_student_error_output(test_results, feedback),
+            **_parts_reply(question, part, after),
         }, req.source_code, None, now)
 
     sub_id = store.save_submission(
@@ -1899,6 +2100,7 @@ def _submit(req: SubmitRequest, student: dict):
             # aggregation.cluster_submissions(). Nothing to store per row.
             "discussion_point": None,
             "raw_test_results": json.dumps(test_results),
+            "part": part if before is not None else None,
             "created_at": store.sqlite_ts(now),
         }
     )
@@ -1915,16 +2117,28 @@ def _submit(req: SubmitRequest, student: dict):
         "counted": True,
         "hint_state": _hint_state_view(question, state, student_name),
         **_student_error_output(test_results, feedback),
+        **_parts_reply(question, part, after),
     }
 
 
-def _student_test_view(test_results: list, hidden_hints: dict | None = None) -> dict:
+def _student_test_view(test_results: list, hidden_hints: dict | None = None, question: dict | None = None,
+                       parts: task_parts.StudentParts | None = None) -> dict:
     """What a student may see of a test-graded run: every visible test in full (name,
     outcome, message, pytest's short traceback), and of the hidden tests only how many
     there are and how many failed -- no names, no messages: a hidden test's message can
     quote its input or the expected value. The one exception is a sentence the task's
     author wrote for a hidden test (task.yaml's hidden_test_hints), shown when that test
-    fails -- still without its name."""
+    fails -- still without its name.
+
+    With task parts (question and the student's parts given): each visible test says
+    its part, and tests of parts still locked for the student are left out entirely."""
+    keys = [None] * len(test_results)
+    if question is not None and parts is not None and task_parts.has_parts(question):
+        in_part = task_parts.result_parts(question, test_results)
+        keys = [task_parts.key_of(p) for p in in_part]
+        test_results = [r for r, p in zip(test_results, in_part) if p < parts.unlocked]
+        keys = [k for k, p in zip(keys, in_part) if p < parts.unlocked]
+    part_of = {id(r): k for r, k in zip(test_results, keys)}
     visible = [r for r in test_results if r.get("visibility") != "hidden"]
     hidden = [r for r in test_results if r.get("visibility") == "hidden"]
     hints = hidden_hints or {}
@@ -1936,7 +2150,8 @@ def _student_test_view(test_results: list, hidden_hints: dict | None = None) -> 
              "passed": r.get("passed"), "message": r.get("message") or "", "details": r.get("details") or "",
              # Their own prints, from visible tests only: printed during a hidden test, the
              # output could show that test's data.
-             "output": r.get("output") or ""}
+             "output": r.get("output") or "",
+             "part": part_of.get(id(r))}
             for r in visible
         ],
         "hidden_tests": {"total": len(hidden), "failed": sum(1 for r in hidden if not r.get("passed")),
@@ -1948,13 +2163,15 @@ def _student_test_view(test_results: list, hidden_hints: dict | None = None) -> 
     }
 
 
-def _tests_feedback(question: dict, source_code: str, test_results: list, hint_level: int) -> dict:
+def _tests_feedback(question: dict, source_code: str, test_results: list, hint_level: int, part: int = 0) -> dict:
     """judge_and_feedback() for a test-graded task -- at submit time and when a hint
-    unlocked later is shown for the student's latest submission."""
+    unlocked later is shown for the student's latest submission. part: a task with
+    parts is judged on that part's tests only, with its hints."""
     try:
         return judge_and_feedback(
-            question["prompt"], source_code, test_results, language=question["language"],
-            hint_level=hint_level, hint_ladder=question.get("hint_ladder"), grading_mode="tests",
+            question["prompt"], source_code, task_parts.results_of_part(question, test_results, part),
+            language=question["language"], hint_level=hint_level,
+            hint_ladder=task_parts.hint_ladder_of(question, part), grading_mode="tests",
         )
     except Exception:
         raise _internal_error("grading feedback failed")
@@ -2006,8 +2223,10 @@ def _submit_tests_mode(req: SubmitRequest, question: dict, student_name: str, at
         raise _runner_unavailable(e)
     test_results = task_runner.as_dicts(results)
 
-    state = _hint_state_now(question, student_name, attempt_at=None if near else now)
-    feedback = _tests_feedback(question, source_code, test_results, state.level)
+    before, part, state, after = _graded_part(question, student_name, test_results, now, counted=not near)
+    feedback = _whole_task(question, _tests_feedback(question, source_code, test_results, state.level, part),
+                           test_results, part, after)
+    hidden_hints = (question.get("task_meta") or {}).get("hidden_test_hints")
     if near:
         return _similar_code_reply(question, student_name, near, {
             "tests_passed": feedback["tests_passed"], "tests_total": feedback["tests_total"],
@@ -2015,7 +2234,8 @@ def _submit_tests_mode(req: SubmitRequest, question: dict, student_name: str, at
             "hint_tier": feedback.get("hint_tier"), "hint_ceiling": feedback.get("hint_ceiling"),
             "hint_state": _hint_state_view(question, state, student_name), "traceback": None, "hidden_crash": False,
             "hidden_error": None,
-            **_student_test_view(test_results, (question.get("task_meta") or {}).get("hidden_test_hints")),
+            **_student_test_view(test_results, hidden_hints, question, after),
+            **_parts_reply(question, part, after),
         }, source_code, prepared, now)
 
     sub_id = store.save_submission({
@@ -2025,7 +2245,7 @@ def _submit_tests_mode(req: SubmitRequest, question: dict, student_name: str, at
         "verdict": feedback["verdict"], "error_type": feedback["error_type"],
         "exec_verdict": feedback["exec_verdict"], "rejection_reason": None, "feedback": feedback["feedback"],
         "discussion_point": None, "raw_test_results": json.dumps(test_results), "files": prepared,
-        "created_at": store.sqlite_ts(now),
+        "part": part if before is not None else None, "created_at": store.sqlite_ts(now),
     })
     return {
         "submission_id": sub_id,
@@ -2043,7 +2263,8 @@ def _submit_tests_mode(req: SubmitRequest, question: dict, student_name: str, at
         "traceback": None,
         "hidden_crash": False,
         "hidden_error": None,
-        **_student_test_view(test_results, (question.get("task_meta") or {}).get("hidden_test_hints")),
+        **_student_test_view(test_results, hidden_hints, question, after),
+        **_parts_reply(question, part, after),
     }
 
 
@@ -2080,7 +2301,8 @@ def _run(req: RunRequest, student: dict | None):
     if student is not None:
         _check_student_question(student, question)
     if question["grading_mode"] == "tests":
-        return _run_tests_mode(req, question, lecturer=student is None)
+        return _run_tests_mode(req, question, lecturer=student is None,
+                               student_name=student["student_name"] if student else None)
     if len(req.stdin) > MAX_RUN_STDIN_CHARS:
         raise HTTPException(status_code=400, detail=f"The input is too long (max {MAX_RUN_STDIN_CHARS:,} characters).")
 
@@ -2122,7 +2344,7 @@ def _run(req: RunRequest, student: dict | None):
     }
 
 
-def _run_tests_mode(req: RunRequest, question: dict, lecturer: bool) -> dict:
+def _run_tests_mode(req: RunRequest, question: dict, lecturer: bool, student_name: str | None = None) -> dict:
     """Run for a test-graded task: the visible tests on the student's files, ungraded and
     not stored. The lecturer's run (projector) includes the hidden tests too."""
     editable = task_runner.editable_files(question)
@@ -2141,7 +2363,10 @@ def _run_tests_mode(req: RunRequest, question: dict, lecturer: bool) -> dict:
         results = task_runner.as_dicts(task_runner.run_tests(question, prepared, include_hidden=lecturer))
     except Judge0Error as e:
         raise _runner_unavailable(e)
-    view = _student_test_view(results)
+    # A student sees only the tests of parts they've unlocked; the lecturer sees all.
+    parts = (_parts_state(question, student_name)
+             if student_name and not lecturer and task_parts.has_parts(question) else None)
+    view = _student_test_view(results, None, question, parts)
     if lecturer:
         view["hidden_test_results"] = [
             {"name": r["test_name"], "file": r["test_file"], "outcome": r["outcome"], "passed": r["passed"],
@@ -2230,10 +2455,10 @@ def api_lecturer_question_activity(question_id: str):
             result.append({"student_name": name, "status": "away", "idle_seconds": None, "nudged": False,
                            **attempts.get(name, _NO_ATTEMPTS)})
             continue
-        idle_for = _seconds_since(row["last_edit_at"] or row["first_seen_at"])
+        idle_for = _idle_seconds(row, question)
         if _seconds_since(row["last_seen_at"]) > AWAY_AFTER_SECONDS:
             status = "away"
-        elif idle_for >= threshold:
+        elif idle_for >= threshold and not task_timer.is_paused(question):
             status = "idle"
         else:
             status = "active"

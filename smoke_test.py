@@ -630,8 +630,9 @@ def _run_test_graded_checks(client):
     assert status["question"]["grading_mode"] == "tests" and "build" in status
     ws = client.get(f"/api/lecture/questions/{qid}/workspace").json()["files"]
     assert [(f["path"], f["editable"]) for f in ws] == [
-        ("solution.py", True), ("tests/test_sales.py", False), ("data/sales.csv", False)]
-    for secret in ("hidden_tests/test_sales_hidden.py", "reference/solution.py", "wrong/forgot_fillna/solution.py"):
+        ("solution.py", True), ("tests/test_load.py", False), ("tests/test_region.py", False),
+        ("data/sales.csv", False)]
+    for secret in ("hidden_tests/test_load_hidden.py", "reference/solution.py", "wrong/forgot_fillna/solution.py"):
         assert client.get(f"/api/lecture/questions/{qid}/workspace/{secret}").status_code == 404, secret
     print("Test-graded task: workspace has no hidden tests, reference or wrong solutions   OK")
 
@@ -639,9 +640,10 @@ def _run_test_graded_checks(client):
     r = client.post("/api/run", json={"student_name": "Tara", "question_id": qid, "source_code": "",
                                       "files": {"solution.py": solutions["starter"]}})
     assert r.status_code == 200, r.text
-    assert [t["passed"] for t in r.json()["test_results"]] == [False, True, False], r.json()
+    # The example has two parts; before part B opens, Run shows part A's visible tests only.
+    assert [(t["passed"], t["part"]) for t in r.json()["test_results"]] == [(False, "A"), (True, "A")], r.json()
     assert pytest_runs[-1] == "starter"
-    print("Test-graded task: Run = the visible tests only   OK")
+    print("Test-graded task: Run = the visible tests of open parts only   OK")
 
     plans = {"Tara": "all_pass", "Uma": "wrong_forgot_fillna", "Vic": "wrong_forgot_fillna",
              "Wim": "wrong_sorted_ascending", "Xan": "syntax_error"}
@@ -656,7 +658,9 @@ def _run_test_graded_checks(client):
     assert (uma["verdict"], uma["tests_passed"]) == ("partially_correct", 4), uma
     assert uma["hidden_tests"] == {"total": 2, "failed": 1, "hints": ["Checks the sale with no units recorded."]}
     # The default hint policy's free attempt: results, no hint yet (backend/hint_policy.py).
-    assert uma["hint_tier"] == 0 and uma["feedback"].startswith("4/5 tests passed"), uma
+    # The example has parts: the pass count is part A's (where Uma's mistake is).
+    assert uma["hint_tier"] == 0 and uma["feedback"].startswith("Part A: 2/3 tests passed"), uma
+    assert uma["part"] == "A" and uma["parts"]["current"] == 0, uma
     assert uma["hint_state"]["level"] == 0 and uma["hint_state"]["counted_attempts"] == 1, uma["hint_state"]
     # A second, changed attempt (a renamed variable: not a duplicate, but the same code
     # shape, so Uma still groups with Vic) unlocks the task's own hint ladder.
@@ -679,7 +683,10 @@ def _run_test_graded_checks(client):
     wrong = {tuple(t["name"] for t in c["failing_tests"]): c for c in clusters if c["exec_verdict"] == "wrong_answer"}
     assert wrong[("test_missing_units_count_as_zero",)]["count"] == 2, wrong
     assert wrong[("test_missing_units_count_as_zero",)]["failing_tests"][0]["visibility"] == "hidden"
-    assert ("test_largest_region_first", "test_uses_the_dataframe_it_is_given") in wrong
+    # Wim's bug is in part B, but he submitted while on part A, which his code passes:
+    # "Part A done", not a part-B wrong answer yet (backend/task_parts.py).
+    assert ("test_largest_region_first", "test_uses_the_dataframe_it_is_given") not in wrong
+    assert replies["Wim"]["part"] == "A" and replies["Wim"]["feedback"].startswith("Part A done"), replies["Wim"]
     assert any(c["exec_verdict"] == "syntax_error" for c in clusters)
     detail = client.get(f"/api/lecturer/submissions/{uma['submission_id']}").json()
     assert detail["files"] == {"solution.py": solutions["wrong_forgot_fillna"]}

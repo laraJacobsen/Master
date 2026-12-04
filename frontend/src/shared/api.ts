@@ -6,6 +6,7 @@ import type {
   HintDraftRequest,
   HintDraftResponse,
   HintRelease,
+  TimerView,
   HintStateResponse,
   JoinedCountResponse,
   LectureFinishResponse,
@@ -377,6 +378,24 @@ export function fetchHintRelease(questionId: string): Promise<HintRelease> {
 export function releaseHint(questionId: string): Promise<HintRelease> {
   return apiFetch(`${API_BASE}/api/lecturer/questions/${encodeURIComponent(questionId)}/hint_release`, {
     method: "POST",
+  }).then((res) => asJson(res));
+}
+
+export function fetchTimer(questionId: string): Promise<TimerView> {
+  return apiFetch(`${API_BASE}/api/lecturer/questions/${encodeURIComponent(questionId)}/timer`).then((res) =>
+    asJson(res),
+  );
+}
+
+// "+N min", "Pause", "Resume" on the live dashboard.
+export function changeTimer(
+  questionId: string,
+  change: { action: "extend"; seconds: number } | { action: "pause" } | { action: "resume" },
+): Promise<TimerView> {
+  return apiFetch(`${API_BASE}/api/lecturer/questions/${encodeURIComponent(questionId)}/timer`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(change),
   }).then((res) => asJson(res));
 }
 

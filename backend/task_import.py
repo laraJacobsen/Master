@@ -85,12 +85,21 @@ def question_fields(spec: TaskSpec) -> dict:
             "hidden_test_hints": spec.hidden_test_hints,
         },
     }
+    if spec.parts:
+        # Test-graded parts keep their selectors; a stdout case carries its part itself.
+        fields["task_meta"]["parts"] = [
+            {"title": p["title"], "description": p.get("description") or "", "hints": p.get("hints") or None,
+             **({"tests": list(p["tests"])} if spec.grading == "tests" else {})}
+            for p in spec.parts
+        ]
+        fields["task_meta"]["parts_unlock"] = spec.parts_unlock
     starter = {f.path: f.content for f in spec.files_with_role("starter")}
     reference = {f.path: f.content for f in spec.files_with_role("reference")}
     if spec.grading == "stdout":
         name = spec.editable[0]
         fields.update(
-            test_cases=[{"stdin": c.stdin, "expected_stdout": c.expected_stdout, "files": c.files}
+            test_cases=[{"stdin": c.stdin, "expected_stdout": c.expected_stdout, "files": c.files,
+                         **({"part": c.part} if spec.parts else {})}
                         for c in spec.stdout_cases],
             starter_code=starter.get(name),
             reference_solution=reference[name],
@@ -136,8 +145,13 @@ def spec_of_question(q: dict) -> TaskSpec:
         # The defaults stay unwritten (None), as in a task.yaml without the block.
         hint_policy=None if hint_policy.of_question(q) == hint_policy.DEFAULT else hint_policy.of_question(q).to_dict(),
     )
+    parts = meta.get("parts") or []
+    spec.parts_unlock = meta.get("parts_unlock") or "sequential"
     if spec.grading == "tests":
         spec.files = [TaskFile(f["path"], f["role"], f["content"]) for f in q.get("task_files") or []]
+        spec.parts = [{"title": p.get("title") or f"Part {i + 1}", "description": p.get("description") or "",
+                       "tests": list(p.get("tests") or []), "hints": p.get("hints") or None}
+                      for i, p in enumerate(parts)]
         return spec
 
     # A setup-page task: its packages allow-list has no requirements.txt to come from.
@@ -157,5 +171,10 @@ def spec_of_question(q: dict) -> TaskSpec:
             expected_stdout=case.get("expected_stdout", ""),
             files=[{"name": f["name"], "content": f["content"]} for f in case.get("files") or []],
             visible=i == 0,
+            part=int(case.get("part") or 0),
         ))
+    if parts:
+        spec.parts = [{"title": p.get("title") or f"Part {i + 1}", "description": p.get("description") or "",
+                       "tests": [c.name for c in spec.stdout_cases if c.part == i], "hints": p.get("hints") or None}
+                      for i, p in enumerate(parts)]
     return spec
