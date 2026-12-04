@@ -162,7 +162,8 @@ def hint_state(policy: HintPolicy, attempt_times: list[float], releases: list[tu
         [(t, 1, None) for t in attempt_times]
         + [(t, 0, lv) for t, lv in releases]
         + [(t, 0, "bump") for t in bumps
-           if (passed_at is None or t < passed_at) and (since is None or t >= since)],
+           # A release in the very second a part opened came before it opened.
+           if (passed_at is None or t < passed_at) and (since is None or t > since)],
         # Releases before attempts at the same second; never compare the payloads.
         key=lambda e: (e[0], e[1]),
     )

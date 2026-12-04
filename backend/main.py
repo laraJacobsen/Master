@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from collections import defaultdict
@@ -1445,8 +1446,8 @@ def api_lecture_attempts(question_id: str, student: dict = Depends(_student)):
     return [
         {
             "id": row["id"],
-            # Task parts: the part the attempt was graded on ("A", ...); None without parts.
-            "part": task_parts.key_of(row.get("part") or 0) if parts is not None else None,
+            # Task parts: the part the attempt was graded on ("A", ...); only with parts.
+            **({"part": task_parts.key_of(row.get("part") or 0)} if parts is not None else {}),
             "attempt_number": row["attempt_number"],
             # Rejected before running (empty, too long, ...): shown, but it didn't count.
             "counted": row.get("exec_verdict") != "rejected",
@@ -1818,8 +1819,12 @@ def _whole_task(question: dict, feedback: dict, test_results: list, part: int,
         nxt = after.current if after is not None else None
         opened = f" Part {task_parts.key_of(nxt)} is open: read its description." if nxt is not None and nxt != part else ""
         out.update(verdict="partially_correct", feedback=f"Part {key} done.{opened}", hint_tier=None, hint_ceiling=None)
-    elif out["verdict"] == "correct":
-        out["verdict"] = "partially_correct"
+    else:
+        if out["verdict"] == "correct":
+            out["verdict"] = "partially_correct"
+        if re.match(r"\d+/\d+ (tests|test cases) passed", out["feedback"] or ""):
+            # The plain pass count (no hint yet) is about this part's tests only.
+            out["feedback"] = f"Part {key}: {out['feedback']}"
     return out
 
 

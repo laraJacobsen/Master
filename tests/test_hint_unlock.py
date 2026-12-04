@@ -106,7 +106,7 @@ def test_a_bump_skips_students_who_already_passed():
 
 def test_a_bump_only_counts_from_since():
     # e.g. a task part that unlocked for the student after the release
-    assert hint_state(ATTEMPT, [], [], 60, bumps=[20, 50], since=30).level == 1
+    assert hint_state(ATTEMPT, [], [], 60, bumps=[20, 30, 50], since=30).level == 1  # 30: same second, before
 
 
 def test_bumps_and_attempts_at_the_same_second_sort():
